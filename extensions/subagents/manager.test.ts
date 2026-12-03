@@ -212,3 +212,22 @@ test("send steers an idle subagent into another turn", async () => {
     assert.match(afterSecond?.finalText ?? "", /Second turn/);
   });
 });
+
+test("a settled run's usage reaches the usage hook once per run", async () => {
+  await withManager(async (manager, runtime) => {
+    const records: Array<{ id: string; input: number }> = [];
+    manager.view.setOnUsage((snap, usage) => {
+      for (const record of usage) records.push({ id: snap.id, input: record.usage.input });
+    });
+    const snap = await runTool(runtime, manager.spawn("pi", task("usage accounting")));
+    await runTool(runtime, manager.waitFor([snap.id]));
+    assert.deepEqual(records, [{ id: snap.id, input: 100 }]);
+    // A second run reports only its own usage, not the first run's again.
+    await runTool(runtime, manager.send(snap.id, "again"));
+    await runTool(runtime, manager.waitFor([snap.id]));
+    assert.deepEqual(records, [
+      { id: snap.id, input: 100 },
+      { id: snap.id, input: 200 },
+    ]);
+  });
+});

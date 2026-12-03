@@ -183,7 +183,24 @@ const makeStubSession = (profile: StubProfile, task: SpawnTask): Effect.Effect<S
         });
         yield* emit({
           _tag: "RunSettled",
-          outcome: { _tag: "Completed", finalText },
+          outcome: {
+            _tag: "Completed",
+            finalText,
+            usageRecords: [
+              {
+                provider: "test-provider",
+                model: "test-model",
+                usage: {
+                  input: 100 * (turn + 1),
+                  output: 10,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  totalTokens: 100 * (turn + 1) + 10,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                },
+              },
+            ],
+          },
         });
       });
 

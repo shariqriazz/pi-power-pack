@@ -24,6 +24,7 @@ import type {
   SubagentMeta,
   SubagentSnapshot,
   SubagentStatus,
+  SubagentUsageRecord,
   TranscriptItem,
 } from "./domain.ts";
 import { BackendUnavailableError, ConcurrencyLimitError, latestText, SendError, SpawnError } from "./domain.ts";
@@ -99,6 +100,8 @@ export interface SubagentReadModel {
    * delivered as a follow-up message).
    */
   setOnSettled(hook: ((snap: SubagentSnapshot, consumed: boolean) => void) | undefined): void;
+  /** A settled run's token usage per model, for the parent's usage ledger. */
+  setOnUsage(hook: ((snap: SubagentSnapshot, records: ReadonlyArray<SubagentUsageRecord>) => void) | undefined): void;
 }
 
 // --- Service --------------------------------------------------------------------
@@ -177,6 +180,7 @@ const makeManager = Effect.gen(function* () {
   };
   let disposed = false;
   let onSettled: ((snap: SubagentSnapshot, consumed: boolean) => void) | undefined;
+  let onUsage: ((snap: SubagentSnapshot, records: ReadonlyArray<SubagentUsageRecord>) => void) | undefined;
 
   const notify = (id?: string) => {
     const waiters = changeWaiters;
@@ -271,6 +275,13 @@ const makeManager = Effect.gen(function* () {
     s.queued = [];
     const consumed = (waitInterest.get(s.id) ?? 0) > 0;
     notify(s.id);
+    if (!disposed && outcome.usageRecords?.length) {
+      try {
+        onUsage?.(s, outcome.usageRecords);
+      } catch {
+        // Recording usage must never disturb settlement.
+      }
+    }
     try {
       // During teardown, don't queue results into a shutting-down session.
       if (!disposed && !rollingBack.has(s.id)) onSettled?.(s, consumed || persistOnly);
@@ -722,6 +733,9 @@ const makeManager = Effect.gen(function* () {
     },
     setOnSettled: (hook) => {
       onSettled = hook;
+    },
+    setOnUsage: (hook) => {
+      onUsage = hook;
     },
   };
 

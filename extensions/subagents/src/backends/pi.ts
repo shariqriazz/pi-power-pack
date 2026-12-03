@@ -421,18 +421,68 @@ export function translateSessionEvent(
   }
 }
 
+/** A run's assistant usage summed per model, so the parent can record it with pi.appendUsage(). */
+export function usageSinceRun(
+  messages: ReadonlyArray<unknown>,
+  fromIndex: number,
+): import("../domain.ts").SubagentUsageRecord[] {
+  const byModel = new Map<string, import("../domain.ts").SubagentUsageRecord>();
+  for (let i = Math.max(0, fromIndex); i < messages.length; i++) {
+    const msg = messages[i];
+    if (messageRole(msg) !== "assistant") continue;
+    const assistant = msg as AssistantMessage;
+    const usage = assistant.usage;
+    if (!usage) continue;
+    const key = `${assistant.provider}/${assistant.model}`;
+    const total = byModel.get(key)?.usage;
+    byModel.set(key, {
+      provider: assistant.provider,
+      model: assistant.model,
+      usage: total
+        ? {
+            input: total.input + usage.input,
+            output: total.output + usage.output,
+            cacheRead: total.cacheRead + usage.cacheRead,
+            cacheWrite: total.cacheWrite + usage.cacheWrite,
+            ...(total.cacheWrite1h != null || usage.cacheWrite1h != null
+              ? { cacheWrite1h: (total.cacheWrite1h ?? 0) + (usage.cacheWrite1h ?? 0) }
+              : {}),
+            ...(total.reasoning != null || usage.reasoning != null
+              ? { reasoning: (total.reasoning ?? 0) + (usage.reasoning ?? 0) }
+              : {}),
+            ...(total.imageOutput != null || usage.imageOutput != null
+              ? { imageOutput: (total.imageOutput ?? 0) + (usage.imageOutput ?? 0) }
+              : {}),
+            totalTokens: total.totalTokens + usage.totalTokens,
+            cost: {
+              input: total.cost.input + usage.cost.input,
+              output: total.cost.output + usage.cost.output,
+              cacheRead: total.cost.cacheRead + usage.cost.cacheRead,
+              cacheWrite: total.cost.cacheWrite + usage.cost.cacheWrite,
+              total: total.cost.total + usage.cost.total,
+            },
+          }
+        : { ...usage, cost: { ...usage.cost } },
+    });
+  }
+  // A run that produced no tokens leaves no ledger noise.
+  return [...byModel.values()].filter((record) => record.usage.totalTokens > 0);
+}
+
 /** Settle one run from its own messages; an earlier run's answer never counts. */
 export function settledOutcome(
   messages: ReadonlyArray<unknown>,
   fromIndex: number,
   runError: string | undefined,
 ): Extract<SubagentEvent, { _tag: "RunSettled" }>["outcome"] {
+  const usageRecords = usageSinceRun(messages, fromIndex);
+  const usage = usageRecords.length ? { usageRecords } : {};
   const last = lastAssistantMessage(messages, fromIndex);
   const partialText = finalOutput(messages, fromIndex) || undefined;
-  if (last?.stopReason === "aborted") return { _tag: "Interrupted", partialText };
+  if (last?.stopReason === "aborted") return { _tag: "Interrupted", partialText, ...usage };
   const errorText = runError ?? (last?.stopReason === "error" ? (last.errorMessage ?? "Run failed") : undefined);
-  if (errorText !== undefined) return { _tag: "Failed", errorText: boundedError(errorText), partialText };
-  return { _tag: "Completed", finalText: finalOutput(messages, fromIndex) };
+  if (errorText !== undefined) return { _tag: "Failed", errorText: boundedError(errorText), partialText, ...usage };
+  return { _tag: "Completed", finalText: finalOutput(messages, fromIndex), ...usage };
 }
 
 export function boundedError(error: unknown) {

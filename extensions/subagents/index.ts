@@ -290,6 +290,23 @@ export default function (pi: ExtensionAPI) {
       .runPromise(SubagentManager)
       .then((manager) => {
         manager.view.setOnSettled(onSettled);
+        manager.view.setOnUsage((snap, records) => {
+          // pi.appendUsage exists since Pi 1.8.0; older Pi versions simply go without the ledger.
+          if (typeof pi.appendUsage !== "function") return;
+          for (const record of records) {
+            try {
+              pi.appendUsage({
+                kind: "subagent",
+                provider: record.provider,
+                model: record.model,
+                usage: record.usage,
+                note: `${snap.id} ${snap.title}`.slice(0, 120),
+              });
+            } catch {
+              // A session that is closing must not break settlement.
+            }
+          }
+        });
         for (const message of peerHistory) manager.view.recordPeerMessage(message);
         unsubStatus?.();
         unsubStatus = manager.view.subscribe(() => updateStatus(manager));

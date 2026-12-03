@@ -6,7 +6,7 @@
  * `SubagentEvent` union.
  */
 
-import type { Message, Model } from "@earendil-works/pi-ai";
+import type { Message, Model, Usage } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { Data } from "effect";
 import type { CapabilityMode, ChildSessionOptions, IsolationMode } from "./config.ts";
@@ -145,14 +145,30 @@ export interface QueuedMessage {
 
 // --- Events ------------------------------------------------------------------
 
+/** One model's usage in a run, summed across its assistant messages. */
+export interface SubagentUsageRecord {
+  readonly provider: string;
+  readonly model: string;
+  readonly usage: Usage;
+}
+
 export type RunOutcome =
-  | { readonly _tag: "Completed"; readonly finalText: string }
+  | {
+      readonly _tag: "Completed";
+      readonly finalText: string;
+      readonly usageRecords?: ReadonlyArray<SubagentUsageRecord>;
+    }
   | {
       readonly _tag: "Failed";
       readonly errorText: string;
       readonly partialText?: string;
+      readonly usageRecords?: ReadonlyArray<SubagentUsageRecord>;
     }
-  | { readonly _tag: "Interrupted"; readonly partialText?: string };
+  | {
+      readonly _tag: "Interrupted";
+      readonly partialText?: string;
+      readonly usageRecords?: ReadonlyArray<SubagentUsageRecord>;
+    };
 
 /**
  * Normalized activity stream. Previews (`argsPreview`, `outputPreview`) are

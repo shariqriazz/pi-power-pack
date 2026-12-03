@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.11.3] - 2026-12-03
+
+- Subagent runs record their token usage in the parent session through Pi 1.8.0's `pi.appendUsage()`, so the footer cost and session stats count children. Each run reports only its own usage, summed per model.
+
 ## [0.11.2] - 2026-12-03
 
 - Pi 1.8.0 support: resumed in-process subagents keep their session directory after the `SessionManager.open` change, the tool schemas use a TypeBox string enum again after pi-ai moved its own to pi-schema, and the tests match the new `ExecResult`.
