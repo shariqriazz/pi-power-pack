@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.11.2] - 2026-12-03
+
+- Pi 1.8.0 support: resumed in-process subagents keep their session directory after the `SessionManager.open` change, the tool schemas use a TypeBox string enum again after pi-ai moved its own to pi-schema, and the tests match the new `ExecResult`.
+
 ## [0.11.1] - 2026-11-10
 
 - In-process subagents no longer clear or replace the parent's Context Usage card, running-terminal list, or running-subagent list.

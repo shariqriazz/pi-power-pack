@@ -16,10 +16,16 @@ const runFile = promisify(execFile);
 const exec = async (command: string, args: string[]) => {
   try {
     const result = await runFile(command, args, { encoding: "utf8" });
-    return { stdout: result.stdout, stderr: result.stderr, code: 0, killed: false };
+    return { stdout: result.stdout, stderr: result.stderr, code: 0, killed: false, truncated: false };
   } catch (error) {
     const failed = error as { stdout?: string; stderr?: string; code?: number };
-    return { stdout: failed.stdout ?? "", stderr: failed.stderr ?? "", code: failed.code ?? 1, killed: false };
+    return {
+      stdout: failed.stdout ?? "",
+      stderr: failed.stderr ?? "",
+      code: failed.code ?? 1,
+      killed: false,
+      truncated: false,
+    };
   }
 };
 

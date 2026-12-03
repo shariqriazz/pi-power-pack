@@ -19,6 +19,7 @@ import type {
   ModelRegistry,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import path from "node:path";
 import { createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { Cause, Scope } from "effect";
 import { Effect, Queue, Stream } from "effect";
@@ -465,7 +466,9 @@ const makePiSession = (task: SpawnTask): Effect.Effect<SubagentSession, SpawnErr
           noExtensions: task.childOptions?.extensions === false,
         });
         const sessionManager = task.resumeSessionFile
-          ? SessionManager.open(task.resumeSessionFile, undefined, task.cwd)
+          ? // Pi 1.8.0: without sessionDir, /new, /fork and /clone would leave the file's folder
+            // for the cwd default; passing the file's folder keeps the child's sessions together.
+            SessionManager.open(task.resumeSessionFile, path.dirname(task.resumeSessionFile), task.cwd)
           : SessionManager.create(task.cwd, undefined, {
               parentSession: task.parent.parentSessionFile,
             });

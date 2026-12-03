@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { StringEnum } from "@earendil-works/pi-ai";
+
 import { Type } from "typebox";
+import { StringEnum } from "../shared/string-enum.ts";
 import { resolveFirecrawlConfig } from "./auth.ts";
 import {
   buildDeveloperSearchBody,

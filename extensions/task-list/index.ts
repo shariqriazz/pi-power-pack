@@ -1,8 +1,9 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { StringEnum } from "@earendil-works/pi-ai";
+
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { StringEnum } from "../shared/string-enum.ts";
 import { clearActivitySource, setActivitySource, type ActivityState } from "../shared/activity-dock.ts";
 import { oneLine } from "../shared/tui-dashboard.ts";
 import {
