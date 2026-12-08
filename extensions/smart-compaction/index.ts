@@ -9,6 +9,7 @@ import { openModelPicker } from "./model-picker.ts";
 import {
   compactionThresholdTokens,
   loadSmartCompactionConfig,
+  maxRequestBytesForModel,
   saveSmartCompactionConfig,
   type SmartCompactionConfig,
 } from "./config.ts";
@@ -115,7 +116,7 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
         const compaction = await runSmartCompaction({
           event,
           ctx,
-          config,
+          config: { ...config, maxRequestBytes: maxRequestBytesForModel(config, ctx.model?.provider, ctx.model?.id) },
           tools: () => pi.getAllTools(),
           ...(ctx.sessionManager?.getSessionId
             ? { cached: { request: requests.last(), sessionId: ctx.sessionManager.getSessionId() } }
@@ -218,7 +219,8 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
       const threshold = compactionThresholdTokens(config, contextWindow);
       const tokens = Math.max(usage?.tokens ?? 0, size.tokens);
       const overTokens = threshold !== undefined && tokens >= threshold;
-      const overBytes = config.maxRequestBytes !== undefined && size.bytes >= config.maxRequestBytes;
+      const byteCeiling = maxRequestBytesForModel(config, ctx.model?.provider, ctx.model?.id);
+      const overBytes = byteCeiling !== undefined && size.bytes >= byteCeiling;
       const justCompacted = compactedSinceLastRequest;
       compactedSinceLastRequest = false;
       if (!overTokens && !overBytes) {
@@ -237,7 +239,8 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
         // Recent images can exceed the byte ceiling while counting for little
         // in Pi's token estimate, so they survive compaction; this request
         // leaves out the oldest of them instead.
-        const trimmed = overBytes ? omitOldestImages(event.messages, config.maxRequestBytes!) : undefined;
+        const trimmed =
+          overBytes && byteCeiling !== undefined ? omitOldestImages(event.messages, byteCeiling) : undefined;
         return trimmed ? { messages: trimmed } : undefined;
       }
       stuckAtTokens = undefined;
@@ -385,12 +388,34 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
           return;
         }
         if (setting === "max-bytes") {
+          const parts = sub.split(/\s+/);
+          const pattern = parts.length > 2 ? parts.slice(2).join(" ").trim() : "";
+          if (pattern) {
+            const rules = { ...(config.maxRequestBytesByModel ?? {}) };
+            if (value === "off") {
+              rules[pattern] = null;
+            } else {
+              const bytes = Number(value?.replaceAll(",", ""));
+              if (!Number.isFinite(bytes) || bytes <= 0) {
+                cmdCtx.ui.notify("Usage: /smart-compaction max-bytes <bytes|off> [provider/model-pattern]", "warning");
+                return;
+              }
+              rules[pattern] = Math.floor(bytes);
+            }
+            config.maxRequestBytesByModel = rules;
+            saveSmartCompactionConfig(config, options.configFile);
+            cmdCtx.ui.notify(
+              `Request byte ceiling for ${pattern}: ${value === "off" ? "off" : `${Number(value?.replaceAll(",", "")).toLocaleString()} bytes`}`,
+              "info",
+            );
+            return;
+          }
           if (value === "off") {
             config.maxRequestBytes = undefined;
           } else {
             const bytes = Number(value?.replaceAll(",", ""));
             if (!Number.isFinite(bytes) || bytes <= 0) {
-              cmdCtx.ui.notify("Usage: /smart-compaction max-bytes <bytes|off>", "warning");
+              cmdCtx.ui.notify("Usage: /smart-compaction max-bytes <bytes|off> [provider/model-pattern]", "warning");
               return;
             }
             config.maxRequestBytes = Math.floor(bytes);
@@ -448,14 +473,23 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
           `Thinking Level: ${currentThinkingDesc}`,
           `Summary Token Ceiling: ${maxTokensDesc}`,
           `Threshold: ${thresholdMode} (${thresholdDesc})`,
-          `Request Byte Ceiling: ${config.maxRequestBytes === undefined ? "off" : `${config.maxRequestBytes.toLocaleString()} bytes`}`,
+          `Request Byte Ceiling: ${config.maxRequestBytes === undefined ? "off" : `${config.maxRequestBytes.toLocaleString()} bytes`}${
+            config.maxRequestBytesByModel && Object.keys(config.maxRequestBytesByModel).length > 0
+              ? `; per-model: ${Object.entries(config.maxRequestBytesByModel)
+                  .map(
+                    ([key, value]) =>
+                      `${key}=${typeof value === "number" && value > 0 ? value.toLocaleString() : "off"}`,
+                  )
+                  .join(", ")}`
+              : ""
+          }`,
           "",
           "Commands:",
           "  /smart-compaction enable | disable",
           "  /smart-compaction threshold percent | hard | hybrid",
           "  /smart-compaction percent <1-100>",
           "  /smart-compaction hard-limit <tokens>",
-          "  /smart-compaction max-bytes <bytes|off>",
+          "  /smart-compaction max-bytes <bytes|off> [provider/model-pattern]",
           "  /compaction-model [inherit | <provider/model>]",
         ].join("\n");
 

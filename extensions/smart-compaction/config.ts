@@ -15,6 +15,15 @@ export interface SmartCompactionConfig {
   hardLimitTokens?: number;
   /** Optional ceiling on the estimated size of a request, for gateways that limit body size. */
   maxRequestBytes?: number;
+  /**
+   * Per-provider or per-model byte ceilings, for gateways that limit body size on some
+   * upstreams only. Keys are either a bare provider id ("cliproxy-responses") or a
+   * provider/model pattern ("cliproxy-responses/factory/*", where * matches anything).
+   * A number sets the ceiling; null or 0 disables it, overriding broader rules.
+   * The most specific match wins: exact provider/model, then the longest matching
+   * pattern, then the bare provider, then the global maxRequestBytes.
+   */
+  maxRequestBytesByModel?: Record<string, number | null>;
 }
 
 export const DEFAULT_SMART_COMPACTION_CONFIG: SmartCompactionConfig = {
@@ -35,6 +44,61 @@ export function compactionThresholdTokens(config: SmartCompactionConfig, context
   if (mode === "percent") return percentLimit;
   if (mode === "hard") return hardLimit;
   return percentLimit === undefined ? hardLimit : Math.min(percentLimit, hardLimit);
+}
+
+function byteCeilingRuleMatchesModel(pattern: string, providerId: string, modelId: string): boolean {
+  const slash = pattern.indexOf("/");
+  if (slash < 0) return pattern === providerId;
+  if (pattern.slice(0, slash) !== providerId) return false;
+  const modelPattern = pattern.slice(slash + 1);
+  if (!modelPattern.includes("*")) return modelPattern === modelId;
+  const regex = new RegExp(
+    `^${modelPattern
+      .split("*")
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("[\\s\\S]*")}$`,
+  );
+  return regex.test(modelId);
+}
+
+/**
+ * Effective request byte ceiling for one model. A `provider/model` exact key wins over
+ * glob patterns (longest matching pattern first), which win over a bare provider key,
+ * which wins over the global maxRequestBytes. A null or 0 value disables the ceiling,
+ * including one a broader rule would have set.
+ */
+export function maxRequestBytesForModel(
+  config: SmartCompactionConfig,
+  providerId: string | undefined,
+  modelId: string | undefined,
+): number | undefined {
+  const rules = config.maxRequestBytesByModel;
+  const fallback =
+    typeof config.maxRequestBytes === "number" && config.maxRequestBytes > 0 ? config.maxRequestBytes : undefined;
+  if (!rules || !providerId || !modelId) return fallback;
+  const exactKey = `${providerId}/${modelId}`;
+  const globKeys: string[] = [];
+  let providerKey: string | undefined;
+  for (const key of Object.keys(rules)) {
+    if (key === exactKey) {
+      const value = rules[key];
+      return typeof value === "number" && value > 0 ? Math.floor(value) : undefined;
+    }
+    if (!key.includes("/")) {
+      if (key === providerId) providerKey = key;
+      continue;
+    }
+    if (key.slice(0, key.indexOf("/")) !== providerId) continue;
+    const modelPattern = key.slice(key.indexOf("/") + 1);
+    if (!modelPattern.includes("*")) continue;
+    if (byteCeilingRuleMatchesModel(key, providerId, modelId)) globKeys.push(key);
+  }
+  globKeys.sort((a, b) => b.length - a.length);
+  for (const key of [...globKeys, ...(providerKey ? [providerKey] : [])]) {
+    const value = rules[key];
+    return typeof value === "number" && value > 0 ? Math.floor(value) : undefined;
+  }
+  return fallback;
 }
 
 export function smartCompactionConfigPath(): string {
@@ -71,6 +135,18 @@ export function loadSmartCompactionConfig(file = smartCompactionConfigPath()): S
       ...(typeof raw.maxRequestBytes === "number" && raw.maxRequestBytes > 0
         ? { maxRequestBytes: Math.floor(raw.maxRequestBytes) }
         : {}),
+      ...(raw.maxRequestBytesByModel && typeof raw.maxRequestBytesByModel === "object"
+        ? {
+            maxRequestBytesByModel: Object.fromEntries(
+              Object.entries(raw.maxRequestBytesByModel).filter(
+                ([key, value]) =>
+                  typeof key === "string" &&
+                  key.trim().length > 0 &&
+                  (value === null || (typeof value === "number" && value >= 0)),
+              ),
+            ),
+          }
+        : {}),
     };
   } catch {
     return { ...DEFAULT_SMART_COMPACTION_CONFIG };
@@ -94,6 +170,9 @@ export function saveSmartCompactionConfig(config: SmartCompactionConfig, file = 
       : {}),
     ...(typeof config.maxRequestBytes === "number" && config.maxRequestBytes > 0
       ? { maxRequestBytes: config.maxRequestBytes }
+      : {}),
+    ...(config.maxRequestBytesByModel && Object.keys(config.maxRequestBytesByModel).length > 0
+      ? { maxRequestBytesByModel: config.maxRequestBytesByModel }
       : {}),
   };
   try {

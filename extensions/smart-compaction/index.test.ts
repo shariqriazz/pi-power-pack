@@ -11,6 +11,7 @@ import type { ExtensionAPI, ExtensionCommandContext, SessionBeforeCompactEvent }
 import {
   compactionThresholdTokens,
   loadSmartCompactionConfig,
+  maxRequestBytesForModel,
   saveSmartCompactionConfig,
   type SmartCompactionConfig,
 } from "./config.ts";
@@ -138,6 +139,58 @@ describe("smart-compaction config", () => {
     assert.equal(compactionThresholdTokens({ ...base, thresholdMode: "hard" }, 1_000_000), 400_000);
     assert.equal(compactionThresholdTokens({ ...base, thresholdMode: "hybrid" }, 200_000), 190_000);
     assert.equal(compactionThresholdTokens({ ...base, thresholdMode: "hybrid" }, 1_000_000), 400_000);
+  });
+
+  it("resolves per-model request byte ceilings with exact, glob, provider, and fallback precedence", () => {
+    const base: SmartCompactionConfig = { version: 1, enabled: true, model: "inherit" };
+    // No rules at all: global fallback or nothing.
+    assert.equal(maxRequestBytesForModel({ ...base }, "openai-codex", "gpt-6.2-astra"), undefined);
+    assert.equal(
+      maxRequestBytesForModel({ ...base, maxRequestBytes: 4_000_000 }, "openai-codex", "gpt-6.2-astra"),
+      4_000_000,
+    );
+
+    const config: SmartCompactionConfig = {
+      ...base,
+      maxRequestBytes: 4_000_000,
+      maxRequestBytesByModel: {
+        "cliproxy-responses/factory/*": 4_000_000,
+        "cliproxy-responses": 3_000_000,
+        "cliproxy-responses/factory/gemini-4-neon": 2_500_000,
+        "openai-codex": null,
+      },
+    };
+    // Exact key beats glob and provider keys.
+    assert.equal(maxRequestBytesForModel(config, "cliproxy-responses", "factory/gemini-4-neon"), 2_500_000);
+    // Glob beats the bare provider key.
+    assert.equal(maxRequestBytesForModel(config, "cliproxy-responses", "factory/gpt-6.1-sol"), 4_000_000);
+    // Bare provider key beats the global fallback.
+    assert.equal(maxRequestBytesForModel(config, "cliproxy-responses", "devin/swe-2-1"), 3_000_000);
+    // A null rule disables the ceiling even though the global fallback exists.
+    assert.equal(maxRequestBytesForModel(config, "openai-codex", "gpt-6.2-astra"), undefined);
+    // A provider with no rule at all uses the global fallback.
+    assert.equal(maxRequestBytesForModel(config, "anthropic", "claude-opus-5-5"), 4_000_000);
+    // Without the global fallback, unmatched models have no ceiling.
+    const noGlobal: SmartCompactionConfig = { ...config, maxRequestBytes: undefined };
+    assert.equal(maxRequestBytesForModel(noGlobal, "anthropic", "claude-opus-5-5"), undefined);
+    assert.equal(maxRequestBytesForModel(noGlobal, "cliproxy-responses", "factory/gpt-6.1-sol"), 4_000_000);
+  });
+
+  it("keeps per-model byte ceilings through a save/load round trip", () => {
+    const { file, cleanup } = createTmpConfig();
+    try {
+      const saved: SmartCompactionConfig = {
+        version: 1,
+        enabled: true,
+        model: "inherit",
+        maxRequestBytesByModel: { "cliproxy-responses/factory/*": 4_000_000, "openai-codex": null },
+      };
+      saveSmartCompactionConfig(saved, file);
+      const loaded = loadSmartCompactionConfig(file);
+      assert.deepEqual(loaded.maxRequestBytesByModel, saved.maxRequestBytesByModel);
+    } finally {
+      cleanup();
+    }
   });
 });
 

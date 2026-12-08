@@ -59,7 +59,7 @@ Pi's own reserve-token threshold still applies. Smart Compaction adds an upper b
 - `hard`: an absolute token count;
 - `hybrid` (default): whichever comes first of 95% and 400,000 tokens.
 
-The size checked is the larger of the usage the provider last reported and Pi's local estimate of the messages about to be sent, so usage a provider misreports cannot hide growth. The optional `maxRequestBytes` also starts compaction when the serialized messages reach that many bytes, for gateways whose body limit is hit before the token bound, for example by encrypted reasoning.
+The size checked is the larger of the usage the provider last reported and Pi's local estimate of the messages about to be sent, so usage a provider misreports cannot hide growth. The optional `maxRequestBytes` also starts compaction when the serialized messages reach that many bytes, for gateways whose body limit is hit before the token bound, for example by encrypted reasoning. `maxRequestBytesByModel` scopes the ceiling to the upstreams that need it: keys are a bare provider id or a `provider/model` pattern with `*` wildcards, a number sets that many bytes, and `null` or `0` turns the ceiling off. The most specific rule wins — exact `provider/model`, then the longest matching pattern, then the bare provider, then the global `maxRequestBytes` — so a gateway limit can apply to `cliproxy-responses/factory/*` without capping models whose upstream has no body limit.
 
 With `maxRequestBytes` set, the messages kept after compaction must fit in half of it. Pi keeps recent messages by estimated tokens, and an image counts for about 1,200 there however many bytes it holds, so when the kept messages are larger, the cut moves to a later message (never a tool result) and the messages passed over are summarized too.
 
@@ -80,7 +80,7 @@ Compacting stops the agent, and Pi would otherwise start a new run for any messa
 - `/smart-compaction threshold percent | hard | hybrid`
 - `/smart-compaction percent <1-100>`
 - `/smart-compaction hard-limit <tokens>`
-- `/smart-compaction max-bytes <bytes|off>`
+- `/smart-compaction max-bytes <bytes|off> [provider/model-pattern]`
 
 ## Configuration
 
@@ -98,4 +98,11 @@ Settings live in `<agent-dir>/smart-compaction.json`:
 }
 ```
 
-`maxSummaryTokens` is optional. Without it, the summary may use the model's full output limit. `maxRequestBytes` is optional and off by default.
+`maxSummaryTokens` is optional. Without it, the summary may use the model's full output limit. `maxRequestBytes` is optional and off by default, and `maxRequestBytesByModel` scopes it per provider or model pattern:
+
+```json
+"maxRequestBytesByModel": {
+  "cliproxy-responses/factory/*": 4000000,
+  "openai-codex": null
+}
+```
