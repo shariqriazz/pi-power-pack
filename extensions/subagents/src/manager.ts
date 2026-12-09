@@ -1,19 +1,15 @@
 /**
  * SubagentManager — owns the registry of running/finished subagents.
  *
- * Each subagent is a scoped `SubagentSession` from a `SubagentBackend` plus a
- * pump fiber that folds its normalized event stream into a mutable
- * `SubagentSnapshot`. Closing a subagent's scope kills the underlying
- * session/process and stops the pump.
+ * Each subagent is a `SubagentSession` from a `SubagentBackend` whose normalized
+ * event stream folds into a mutable `SubagentSnapshot`. Disposing a subagent
+ * stops the underlying session/process and ends its event channel.
  *
- * The manager also exposes a synchronous `SubagentReadModel` so the
- * imperative TUI components (which render synchronously) can read snapshots
- * and issue fire-and-forget commands without touching the Effect runtime.
+ * The manager also exposes a synchronous `SubagentReadModel` so imperative TUI
+ * components can read snapshots and issue fire-and-forget commands directly.
  */
 
-import { Context, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect";
 import type { SubagentBackend, SubagentSession } from "./backend.ts";
-import { BackendRegistry } from "./backend.ts";
 import type {
   BackendName,
   LiveToolState,
@@ -36,6 +32,23 @@ const ERROR_TEXT_MAX_LENGTH = 4_096;
 
 function bounded(text: string) {
   return text.slice(0, ERROR_TEXT_MAX_LENGTH);
+}
+
+/** Resolve with `"ok"` when `operation` finishes before `timeoutMs`, or `"timeout"` otherwise. */
+function withTimeout(operation: Promise<unknown>, timeoutMs: number): Promise<"ok" | "timeout"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    operation.then(
+      () => "ok" as const,
+      () => "ok" as const,
+    ),
+    new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), timeoutMs);
+      timer.unref?.();
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 // --- Internal state -----------------------------------------------------------
@@ -64,8 +77,7 @@ interface MutableSnapshot {
 interface Entry {
   snapshot: MutableSnapshot;
   session: SubagentSession;
-  scope: Scope.Closeable;
-  pump?: Fiber.Fiber<void>;
+  unsubscribe?: () => void;
   liveToolMap: Map<string, LiveToolState>;
   maxConcurrent: number;
   concurrencyGroup: string;
@@ -114,43 +126,28 @@ export interface CancelResult {
 }
 
 export interface SubagentManagerShape {
-  spawn(
-    backend: BackendName,
-    task: SpawnTask,
-  ): Effect.Effect<SubagentSnapshot, SpawnError | ConcurrencyLimitError | BackendUnavailableError>;
+  spawn(backend: BackendName, task: SpawnTask): Promise<SubagentSnapshot>;
   /** Atomically reserve capacity for a complete fan-out before starting it. */
-  spawnBatch(
-    backend: BackendName,
-    tasks: ReadonlyArray<SpawnTask>,
-  ): Effect.Effect<ReadonlyArray<SubagentSnapshot>, SpawnError | ConcurrencyLimitError | BackendUnavailableError>;
+  spawnBatch(backend: BackendName, tasks: ReadonlyArray<SpawnTask>): Promise<ReadonlyArray<SubagentSnapshot>>;
   /**
    * Wait until all listed subagents are settled. Unknown ids are treated as
    * settled (the tool layer validates ids first). While waiting, settles for
-   * these ids are marked "consumed". Interruption (tool abort) releases the
-   * interest and leaves the subagents running.
+   * these ids are marked "consumed". Aborting releases interest and leaves
+   * subagents running.
    */
-  waitFor(ids: ReadonlyArray<string>, onPending?: (pending: string[]) => void): Effect.Effect<void>;
+  waitFor(ids: ReadonlyArray<string>, onPending?: (pending: string[]) => void, signal?: AbortSignal): Promise<void>;
   /** Cancel running subagents; resolves when they have settled. */
-  cancel(ids: ReadonlyArray<string>): Effect.Effect<ReadonlyArray<CancelResult>>;
-  send(id: string, text: string): Effect.Effect<void, SendError>;
-  get(id: string): Effect.Effect<SubagentSnapshot | undefined>;
-  readonly list: Effect.Effect<ReadonlyArray<SubagentSnapshot>>;
-  readonly disposeAll: Effect.Effect<void>;
+  cancel(ids: ReadonlyArray<string>): Promise<ReadonlyArray<CancelResult>>;
+  send(id: string, text: string): Promise<void>;
+  get(id: string): SubagentSnapshot | undefined;
+  list(): ReadonlyArray<SubagentSnapshot>;
+  disposeAll(): Promise<void>;
   readonly view: SubagentReadModel;
 }
 
-export class SubagentManager extends Context.Service<SubagentManager, SubagentManagerShape>()(
-  "subagents/SubagentManager",
-) {}
-
 // --- Implementation --------------------------------------------------------------
 
-const makeManager = Effect.gen(function* () {
-  const registry = yield* BackendRegistry;
-  // Detached forker for sync contexts (read-model commands, pruning) that
-  // preserves the manager's services instead of using the global runtime.
-  const runDetached = Effect.runForkWith(yield* Effect.context());
-
+export function createSubagentManager(registry: ReadonlyMap<BackendName, SubagentBackend>): SubagentManagerShape {
   const entries = new Map<string, Entry>();
   const waitInterest = new Map<string, number>();
   const rollingBack = new Set<string>();
@@ -159,7 +156,7 @@ const makeManager = Effect.gen(function* () {
    * re-registering during notification are not visited in the same sweep. */
   let changeWaiters: Array<() => void> = [];
   const idListeners = new Map<string, Set<() => void>>();
-  const cleanups = new Set<Fiber.Fiber<unknown>>();
+  const cleanups = new Set<Promise<void>>();
   const peerMessages: PeerMessage[] = [];
   let counter = 0;
   // The extension passes catalog-safe ids; the counter serves callers that pass none.
@@ -194,7 +191,7 @@ const makeManager = Effect.gen(function* () {
       }
     }
     if (id) {
-      for (const listener of idListeners.get(id) ?? []) {
+      for (const listener of [...(idListeners.get(id) ?? [])]) {
         try {
           listener();
         } catch {
@@ -204,15 +201,27 @@ const makeManager = Effect.gen(function* () {
     }
   };
 
-  /** Resolves on the next state change. Interruption unregisters the waiter. */
-  const nextChange = Effect.callback<void>((resume) => {
-    const waiter = () => resume(Effect.void);
-    changeWaiters.push(waiter);
-    return Effect.sync(() => {
-      const index = changeWaiters.indexOf(waiter);
-      if (index >= 0) changeWaiters.splice(index, 1);
+  /** Resolves on the next state change or rejects when `signal` aborts. */
+  const nextChange = (signal?: AbortSignal): Promise<void> => {
+    if (signal?.aborted) return Promise.reject(new Error("Operation was aborted."));
+    return new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        const index = changeWaiters.indexOf(waiter);
+        if (index >= 0) changeWaiters.splice(index, 1);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const waiter = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(new Error("Operation was aborted."));
+      };
+      changeWaiters.push(waiter);
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
-  });
+  };
 
   const runningCount = (group: string) =>
     [...entries.values()].filter(
@@ -230,7 +239,15 @@ const makeManager = Effect.gen(function* () {
     }
   };
 
-  const closeEntryScope = (entry: Entry) => Scope.close(entry.scope, Exit.void).pipe(Effect.ignore);
+  const closeEntry = async (entry: Entry): Promise<void> => {
+    entry.unsubscribe?.();
+    entry.unsubscribe = undefined;
+    try {
+      await entry.session.dispose();
+    } catch {
+      // Disposal is terminal and best-effort.
+    }
+  };
 
   const pruneSettled = () => {
     if (entries.size <= MAX_TRACKED) return;
@@ -240,9 +257,8 @@ const makeManager = Effect.gen(function* () {
     for (const entry of candidates) {
       if (entries.size <= MAX_TRACKED) break;
       entries.delete(entry.snapshot.id);
-      const fiber = runDetached(closeEntryScope(entry));
-      cleanups.add(fiber);
-      fiber.addObserver(() => cleanups.delete(fiber));
+      const cleanup = closeEntry(entry).finally(() => cleanups.delete(cleanup));
+      cleanups.add(cleanup);
     }
   };
 
@@ -368,305 +384,239 @@ const makeManager = Effect.gen(function* () {
     notify(s.id);
   };
 
-  const spawnInternal = (backendName: BackendName, task: SpawnTask, preReserved = false) =>
-    Effect.gen(function* () {
-      // Reserve synchronously (before the first yield inside doSpawn) so
-      // parallel tool calls cannot race past the global cap.
+  const spawnInternal = async (
+    backendName: BackendName,
+    task: SpawnTask,
+    preReserved = false,
+  ): Promise<SubagentSnapshot> => {
+    const group = task.concurrencyGroup ?? "default";
+    if (!preReserved) {
+      if (disposed) {
+        throw new SpawnError({ message: "Subagent manager is shutting down." });
+      }
+      if (runningCount(group) + reservedIn(group) >= task.maxConcurrent) {
+        throw new ConcurrencyLimitError({
+          message: `Max ${task.maxConcurrent} Pi subagents can run concurrently. Let one finish or close one before spawning another. Use /subagents config to change maxConcurrent.`,
+        });
+      }
+      reserve(group, 1);
+    }
+
+    try {
+      const backend = registry.get(backendName);
+      if (!backend) {
+        throw new BackendUnavailableError({ message: `Unknown backend "${backendName}".` });
+      }
+      if (!(await backend.available())) {
+        throw new BackendUnavailableError({
+          message: `Backend "${backendName}" is not available on this machine (binary/SDK/credentials missing).`,
+        });
+      }
+
+      const session = await backend.spawn(task);
+      if (disposed) {
+        await withTimeout(session.dispose(), STOP_TIMEOUT_MS);
+        throw new SpawnError({ message: "Subagent manager shut down while spawning." });
+      }
+
+      const id = allocateId(task.preferredId);
+      const meta = session.meta();
+      const entry: Entry = {
+        snapshot: {
+          id,
+          backend: backendName,
+          title: task.title,
+          prompt: task.prompt,
+          cwd: task.cwd,
+          status: "running",
+          createdAt: Date.now(),
+          meta,
+          usage: { contextWindow: meta.contextWindow },
+          transcript: [],
+          liveTools: [],
+          queued: [],
+          finalText: "",
+          turns: 0,
+        },
+        session,
+        liveToolMap: new Map(),
+        maxConcurrent: task.maxConcurrent,
+        concurrencyGroup: group,
+      };
+      entries.set(id, entry);
+
+      entry.unsubscribe = session.subscribe(
+        (event) => foldEvent(entry, event),
+        () => {
+          if (entry.snapshot.status === "running") {
+            settle(entry, {
+              _tag: "Failed",
+              errorText: "Backend event stream ended unexpectedly",
+            });
+          }
+        },
+      );
+
+      notify(id);
+      return entry.snapshot;
+    } finally {
       if (!preReserved) {
-        yield* Effect.suspend((): Effect.Effect<void, SpawnError | ConcurrencyLimitError> => {
-          if (disposed) {
-            return new SpawnError({
-              message: "Subagent manager is shutting down.",
-            });
-          }
-          const group = task.concurrencyGroup ?? "default";
-          if (runningCount(group) + reservedIn(group) >= task.maxConcurrent) {
-            return new ConcurrencyLimitError({
-              message: `Max ${task.maxConcurrent} Pi subagents can run concurrently. Let one finish or close one before spawning another. Use /subagents config to change maxConcurrent.`,
-            });
-          }
-          reserve(group, 1);
-          return Effect.void;
-        });
+        release(group, 1);
+        notify();
       }
+    }
+  };
 
-      const doSpawn = Effect.gen(function* () {
-        const backend: SubagentBackend | undefined = registry.get(backendName);
-        if (!backend) {
-          return yield* new BackendUnavailableError({
-            message: `Unknown backend "${backendName}".`,
-          });
-        }
-        const available = yield* backend.available;
-        if (!available) {
-          return yield* new BackendUnavailableError({
-            message: `Backend "${backendName}" is not available on this machine (binary/SDK/credentials missing).`,
-          });
-        }
+  const spawn = (backendName: BackendName, task: SpawnTask) => spawnInternal(backendName, task, false);
 
-        const scope = yield* Scope.make();
-        const session = yield* Scope.provide(backend.spawn(task), scope).pipe(
-          Effect.onError(() => Scope.close(scope, Exit.void)),
-        );
-        if (disposed) {
-          yield* Scope.close(scope, Exit.void);
-          return yield* new SpawnError({
-            message: "Subagent manager shut down while spawning.",
-          });
-        }
-
-        const id = allocateId(task.preferredId);
-        const meta = yield* session.meta;
-        const entry: Entry = {
-          snapshot: {
-            id,
-            backend: backendName,
-            title: task.title,
-            prompt: task.prompt,
-            cwd: task.cwd,
-            status: "running",
-            createdAt: Date.now(),
-            meta,
-            usage: { contextWindow: meta.contextWindow },
-            transcript: [],
-            liveTools: [],
-            queued: [],
-            finalText: "",
-            turns: 0,
-          },
-          session,
-          scope,
-          liveToolMap: new Map(),
-          maxConcurrent: task.maxConcurrent,
-          concurrencyGroup: task.concurrencyGroup ?? "default",
-        };
-        entries.set(id, entry);
-
-        // Pump: fold the event stream into the snapshot. Tied to the entry
-        // scope, so closing the scope stops it. If the stream ends while the
-        // subagent still looks running, the backend died out from under us.
-        const pump = Stream.runForEach(session.events, (event) => Effect.sync(() => foldEvent(entry, event))).pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              if (entry.snapshot.status === "running") {
-                settle(entry, {
-                  _tag: "Failed",
-                  errorText: "Backend event stream ended unexpectedly",
-                });
-              }
-            }),
-          ),
-        );
-        entry.pump = yield* Scope.provide(Effect.forkScoped(pump), scope);
-
-        notify(id);
-        return entry.snapshot as SubagentSnapshot;
+  const spawnBatch = async (
+    backendName: BackendName,
+    tasks: ReadonlyArray<SpawnTask>,
+  ): Promise<ReadonlyArray<SubagentSnapshot>> => {
+    if (tasks.length === 0) return [];
+    const limit = Math.min(...tasks.map((task) => task.maxConcurrent));
+    const groups = new Set(tasks.map((task) => task.concurrencyGroup ?? "default"));
+    if (groups.size !== 1) {
+      throw new SpawnError({ message: "A batch must use one concurrency group." });
+    }
+    const group = [...groups][0]!;
+    if (disposed) {
+      throw new SpawnError({ message: "Subagent manager is shutting down." });
+    }
+    if (runningCount(group) + reservedIn(group) + tasks.length > limit) {
+      throw new ConcurrencyLimitError({
+        message: `Cannot start ${tasks.length} tasks atomically: ${runningCount(group)} running and ${reservedIn(group)} reserved with maxConcurrent ${limit}.`,
       });
+    }
+    reserve(group, tasks.length);
 
-      return yield* preReserved
-        ? doSpawn
-        : doSpawn.pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                release(task.concurrencyGroup ?? "default", 1);
-                notify();
-              }),
-            ),
-          );
-    });
-
-  const spawn = (backendName: BackendName, task: SpawnTask) => spawnInternal(backendName, task);
-
-  const spawnBatch = (backendName: BackendName, tasks: ReadonlyArray<SpawnTask>) =>
-    Effect.gen(function* () {
-      if (tasks.length === 0) return [];
-      const limit = Math.min(...tasks.map((task) => task.maxConcurrent));
-      const groups = new Set(tasks.map((task) => task.concurrencyGroup ?? "default"));
-      if (groups.size !== 1) {
-        return yield* new SpawnError({ message: "A batch must use one concurrency group." });
-      }
-      const group = [...groups][0]!;
-      yield* Effect.suspend((): Effect.Effect<void, SpawnError | ConcurrencyLimitError> => {
-        if (disposed) {
-          return new SpawnError({ message: "Subagent manager is shutting down." });
-        }
-        if (runningCount(group) + reservedIn(group) + tasks.length > limit) {
-          return new ConcurrencyLimitError({
-            message: `Cannot start ${tasks.length} tasks atomically: ${runningCount(group)} running and ${reservedIn(group)} reserved with maxConcurrent ${limit}.`,
-          });
-        }
-        reserve(group, tasks.length);
-        return Effect.void;
-      });
-      const started: SubagentSnapshot[] = [];
-      return yield* Effect.forEach(
-        tasks,
-        (task) =>
-          spawnInternal(backendName, task, true).pipe(
-            Effect.tap((snapshot) => Effect.sync(() => started.push(snapshot))),
-          ),
-        { concurrency: "unbounded" },
-      ).pipe(
-        Effect.onError(() =>
-          Effect.gen(function* () {
-            for (const snapshot of started) rollingBack.add(snapshot.id);
-            yield* Effect.forEach(
-              started,
-              (snapshot) => {
-                const entry = entries.get(snapshot.id);
-                if (!entry) return Effect.void;
-                entries.delete(snapshot.id);
-                return entry.session.interrupt.pipe(
-                  Effect.timeout(STOP_TIMEOUT_MS),
-                  Effect.ignore,
-                  Effect.andThen(closeEntryScope(entry)),
-                  Effect.timeout(STOP_TIMEOUT_MS),
-                  Effect.ignore,
-                );
-              },
-              { concurrency: "unbounded" },
-            );
-            for (const snapshot of started) rollingBack.delete(snapshot.id);
-            yield* Effect.sync(() => notify());
-          }),
-        ),
-        Effect.ensuring(
-          Effect.sync(() => {
-            release(group, tasks.length);
-            notify();
-          }),
-        ),
+    const started: SubagentSnapshot[] = [];
+    try {
+      const results = await Promise.all(
+        tasks.map(async (task) => {
+          const snapshot = await spawnInternal(backendName, task, true);
+          started.push(snapshot);
+          return snapshot;
+        }),
       );
-    });
-
-  const waitFor = (ids: ReadonlyArray<string>, onPending?: (pending: string[]) => void) =>
-    Effect.suspend(() => {
-      const unique = [...new Set(ids)];
-      addInterest(unique);
-      const loop = Effect.gen(function* () {
-        while (true) {
-          const pending = unique.filter((id) => {
-            const entry = entries.get(id);
-            return entry?.snapshot.status === "running" || entry?.restarting === true;
-          });
-          if (pending.length === 0) return;
-          onPending?.(pending);
-          yield* nextChange;
-        }
-      });
-      return loop.pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            releaseInterest(unique);
-            pruneSettled();
-          }),
-        ),
+      return results;
+    } catch (error) {
+      for (const snapshot of started) rollingBack.add(snapshot.id);
+      await Promise.all(
+        started.map(async (snapshot) => {
+          const entry = entries.get(snapshot.id);
+          if (!entry) return;
+          entries.delete(snapshot.id);
+          await withTimeout(entry.session.interrupt(), STOP_TIMEOUT_MS);
+          await withTimeout(closeEntry(entry), STOP_TIMEOUT_MS);
+        }),
       );
-    });
+      for (const snapshot of started) rollingBack.delete(snapshot.id);
+      notify();
+      throw error;
+    } finally {
+      release(group, tasks.length);
+      notify();
+    }
+  };
 
-  /** Interrupt one running entry, force-closing its scope after 5s. */
-  const abortEntry = (entry: Entry) =>
-    Effect.gen(function* () {
-      if (entry.snapshot.status !== "running") return;
-      const graceful = yield* entry.session.interrupt.pipe(Effect.timeout(STOP_TIMEOUT_MS), Effect.result);
-      if (Result.isFailure(graceful)) {
-        // Settle before closing the scope so the pump's stream-ended
-        // fallback ("Backend event stream ended unexpectedly") cannot win
-        // the race and report the wrong terminal reason.
-        yield* Effect.sync(() => {
-          settle(entry, { _tag: "Interrupted" });
-          entry.snapshot.errorText = "Abort deadline exceeded; session was force-disposed";
-          notify(entry.snapshot.id);
+  const waitFor = async (
+    ids: ReadonlyArray<string>,
+    onPending?: (pending: string[]) => void,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    const unique = [...new Set(ids)];
+    addInterest(unique);
+    try {
+      while (true) {
+        const pending = unique.filter((id) => {
+          const entry = entries.get(id);
+          return entry?.snapshot.status === "running" || entry?.restarting === true;
         });
-        // Bound the close like disposeAll does: a stuck backend finalizer
-        // must not hang cancel after the run is already settled.
-        yield* closeEntryScope(entry).pipe(Effect.timeout(STOP_TIMEOUT_MS), Effect.ignore);
+        if (pending.length === 0) return;
+        onPending?.(pending);
+        await nextChange(signal);
       }
-    });
+    } finally {
+      releaseInterest(unique);
+      pruneSettled();
+    }
+  };
 
-  const cancel = (ids: ReadonlyArray<string>) =>
-    Effect.suspend(() => {
-      const unique = [...new Set(ids)];
-      const running = unique
-        .map((id) => entries.get(id))
-        .filter((entry): entry is Entry => entry?.snapshot.status === "running");
-      const runningIds = running.map((entry) => entry.snapshot.id);
-      // Mark consumed before interrupting so cancellation does not also
-      // enqueue duplicate automatic result messages into the parent.
-      addInterest(runningIds);
-      const work = Effect.gen(function* () {
-        yield* Effect.forEach(running, abortEntry, {
-          concurrency: "unbounded",
-        });
-        while (running.some((entry) => entry.snapshot.status === "running")) {
-          yield* nextChange;
-        }
-      });
-      return work.pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            releaseInterest(runningIds);
-            pruneSettled();
-          }),
-        ),
-        Effect.map((): ReadonlyArray<CancelResult> =>
-          unique.map((id) => {
-            const snapshot = entries.get(id)?.snapshot;
-            return {
-              id,
-              title: snapshot?.title ?? "?",
-              status: snapshot?.status ?? "error",
-              cancelled: runningIds.includes(id),
-            };
-          }),
-        ),
-      );
-    });
+  /** Interrupt one running entry, force-closing its session after 5s. */
+  const abortEntry = async (entry: Entry): Promise<void> => {
+    if (entry.snapshot.status !== "running") return;
+    const outcome = await withTimeout(entry.session.interrupt(), STOP_TIMEOUT_MS);
+    if (outcome === "timeout") {
+      // Settle before closing so the channel-ended fallback cannot win with the wrong reason.
+      settle(entry, { _tag: "Interrupted" });
+      entry.snapshot.errorText = "Abort deadline exceeded; session was force-disposed";
+      notify(entry.snapshot.id);
+      await withTimeout(closeEntry(entry), STOP_TIMEOUT_MS);
+    }
+  };
 
-  const send = (id: string, text: string) =>
-    Effect.suspend((): Effect.Effect<void, SendError> => {
-      const entry = entries.get(id);
-      if (!entry || disposed) {
-        return new SendError({
-          message: `Subagent "${id}" is no longer tracked.`,
+  const cancel = async (ids: ReadonlyArray<string>): Promise<ReadonlyArray<CancelResult>> => {
+    const unique = [...new Set(ids)];
+    const running = unique
+      .map((id) => entries.get(id))
+      .filter((entry): entry is Entry => entry?.snapshot.status === "running");
+    const runningIds = running.map((entry) => entry.snapshot.id);
+    // Mark consumed before interrupting so cancellation does not enqueue duplicate follow-ups.
+    addInterest(runningIds);
+    try {
+      await Promise.all(running.map(abortEntry));
+      while (running.some((entry) => entry.snapshot.status === "running")) {
+        await nextChange();
+      }
+    } finally {
+      releaseInterest(runningIds);
+      pruneSettled();
+    }
+    return unique.map((id) => {
+      const snapshot = entries.get(id)?.snapshot;
+      return {
+        id,
+        title: snapshot?.title ?? "?",
+        status: snapshot?.status ?? "error",
+        cancelled: runningIds.includes(id),
+      };
+    });
+  };
+
+  const send = async (id: string, text: string): Promise<void> => {
+    const entry = entries.get(id);
+    if (!entry || disposed) {
+      throw new SendError({ message: `Subagent "${id}" is no longer tracked.` });
+    }
+    // Restarting a settled subagent occupies a running slot again; steering does not.
+    if (entry.snapshot.status !== "running") {
+      if (runningCount(entry.concurrencyGroup) + reservedIn(entry.concurrencyGroup) >= entry.maxConcurrent) {
+        throw new SendError({
+          message: `Max ${entry.maxConcurrent} Pi subagents can run concurrently; restarting "${id}" would exceed that.`,
         });
       }
-      // Restarting a settled subagent occupies a running slot again, so it
-      // must respect the same cap as spawn. Steering an already-running one
-      // does not consume additional capacity.
-      if (entry.snapshot.status !== "running") {
-        if (runningCount(entry.concurrencyGroup) + reservedIn(entry.concurrencyGroup) >= entry.maxConcurrent) {
-          return new SendError({
-            message: `Max ${entry.maxConcurrent} Pi subagents can run concurrently; restarting "${id}" would exceed that.`,
-          });
-        }
-        // Occupy the slot synchronously: the RunStarted that flips status
-        // arrives via the async pump, and two concurrent restarts must not
-        // both pass the check in that window. Cleared by RunStarted/settle,
-        // or here when the backend rejects the send.
-        entry.restarting = true;
-        // Report the restart as running right away, so send_message, check_agent, list_agents, and
-        // wait_agent do not show the previous run's settled result until RunStarted arrives.
-        const snapshot = entry.snapshot;
-        const previous = { status: snapshot.status, settledAt: snapshot.settledAt, errorText: snapshot.errorText };
-        snapshot.status = "running";
-        snapshot.settledAt = undefined;
-        snapshot.errorText = undefined;
+      entry.restarting = true;
+      const snapshot = entry.snapshot;
+      const previous = { status: snapshot.status, settledAt: snapshot.settledAt, errorText: snapshot.errorText };
+      snapshot.status = "running";
+      snapshot.settledAt = undefined;
+      snapshot.errorText = undefined;
+      notify(snapshot.id);
+      try {
+        await entry.session.send(text);
+      } catch (error) {
+        entry.restarting = false;
+        Object.assign(snapshot, previous);
         notify(snapshot.id);
-        return entry.session.send(text).pipe(
-          Effect.onError(() =>
-            Effect.sync(() => {
-              entry.restarting = false;
-              Object.assign(snapshot, previous);
-              notify(snapshot.id);
-            }),
-          ),
-        );
+        throw error;
       }
-      return entry.session.send(text);
-    });
+      return;
+    }
+    await entry.session.send(text);
+  };
 
-  const disposeAll = Effect.gen(function* () {
+  const disposeAll = async (): Promise<void> => {
     const all = [...entries.values()];
     for (const entry of all) {
       if (entry.snapshot.status === "running") {
@@ -675,18 +625,10 @@ const makeManager = Effect.gen(function* () {
     }
     disposed = true;
     entries.clear();
-    yield* Effect.forEach(all, (entry) => closeEntryScope(entry).pipe(Effect.timeout(STOP_TIMEOUT_MS), Effect.ignore), {
-      concurrency: "unbounded",
-    });
-    // Pruning cleanups are detached; bound them like everything else so a
-    // stuck backend finalizer cannot block runtime shutdown indefinitely.
-    yield* Effect.forEach(
-      [...cleanups],
-      (fiber) => Fiber.await(fiber).pipe(Effect.timeout(STOP_TIMEOUT_MS), Effect.ignore),
-      { concurrency: "unbounded" },
-    ).pipe(Effect.ignore);
-    yield* Effect.sync(() => notify());
-  });
+    await Promise.all(all.map((entry) => withTimeout(closeEntry(entry), STOP_TIMEOUT_MS)));
+    await Promise.all([...cleanups].map((cleanup) => withTimeout(cleanup, STOP_TIMEOUT_MS)));
+    notify();
+  };
 
   const view: SubagentReadModel = {
     list: () => [...entries.values()].map((entry) => entry.snapshot),
@@ -710,14 +652,13 @@ const makeManager = Effect.gen(function* () {
       };
     },
     requestSend: (id, text) => {
-      runDetached(send(id, text).pipe(Effect.ignore));
+      void send(id, text).catch(() => undefined);
     },
     requestAbort: (id) => {
       const entry = entries.get(id);
       if (!entry) return;
-      // UI-initiated aborts are not "consumed": the failed result still
-      // flows back to the parent as a follow-up message, matching v1.
-      runDetached(abortEntry(entry).pipe(Effect.ignore));
+      // UI-initiated aborts are not "consumed": the failed result still flows back to the parent.
+      void abortEntry(entry).catch(() => undefined);
     },
     peerMessages: () => peerMessages,
     recordPeerMessage: (message) => {
@@ -739,24 +680,15 @@ const makeManager = Effect.gen(function* () {
     },
   };
 
-  // Safety net: disposing the ManagedRuntime tears everything down even if
-  // the extension forgot to call disposeAll explicitly.
-  yield* Effect.addFinalizer(() => disposeAll);
-
-  return SubagentManager.of({
+  return {
     spawn,
     spawnBatch,
     waitFor,
     cancel,
     send,
-    get: (id) => Effect.sync(() => entries.get(id)?.snapshot),
-    list: Effect.sync(() => [...entries.values()].map((e) => e.snapshot)),
+    get: (id) => entries.get(id)?.snapshot,
+    list: () => [...entries.values()].map((e) => e.snapshot),
     disposeAll,
     view,
-  });
-});
-
-export const SubagentManagerLive: Layer.Layer<SubagentManager, never, BackendRegistry> = Layer.effect(
-  SubagentManager,
-  makeManager,
-);
+  };
+}

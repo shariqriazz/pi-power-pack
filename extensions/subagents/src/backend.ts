@@ -1,12 +1,8 @@
 /**
- * Backend interface for the in-process Pi subagent runtime. Keeping this
- * boundary makes the Effect manager testable without exposing alternate
- * harnesses or carrying unrelated SDK/process integrations.
+ * Backend interface for Pi subagent runtimes (in-process SDK and RPC child process).
  */
 
-import type { Effect, Scope, Stream } from "effect";
-import { Context } from "effect";
-import type { BackendName, SendError, SpawnError, SpawnTask, SubagentEvent, SubagentMeta } from "./domain.ts";
+import type { BackendName, SpawnTask, SubagentEvent, SubagentMeta } from "./domain.ts";
 
 export interface BackendCapabilities {
   /** Can send() steer a live run (vs. only starting a fresh run when idle). */
@@ -16,44 +12,89 @@ export interface BackendCapabilities {
 }
 
 /**
- * A live subagent session. The manager is the single consumer of `events`;
- * it folds them into the `SubagentSnapshot` everything else reads.
+ * Buffered single-consumer event channel. Events pushed before `subscribe()`
+ * are replayed in order so startup events emitted during `spawn()` are never lost.
+ */
+export class EventChannel<T> {
+  private buffer: T[] = [];
+  private listener?: (event: T) => void;
+  private onEnd?: () => void;
+  private ended = false;
+
+  push(event: T): void {
+    if (this.ended) return;
+    if (this.listener) this.listener(event);
+    else this.buffer.push(event);
+  }
+
+  end(): void {
+    if (this.ended) return;
+    this.ended = true;
+    const finish = this.onEnd;
+    this.listener = undefined;
+    this.onEnd = undefined;
+    finish?.();
+  }
+
+  subscribe(listener: (event: T) => void, onEnd?: () => void): () => void {
+    this.listener = listener;
+    this.onEnd = onEnd;
+    if (this.buffer.length > 0) {
+      const queued = this.buffer.splice(0);
+      for (const event of queued) {
+        if (this.listener !== listener) break;
+        listener(event);
+      }
+    }
+    if (this.ended) {
+      const finish = this.onEnd;
+      this.listener = undefined;
+      this.onEnd = undefined;
+      finish?.();
+    }
+    return () => {
+      if (this.listener === listener) this.listener = undefined;
+      if (this.onEnd === onEnd) this.onEnd = undefined;
+    };
+  }
+}
+
+/**
+ * A live subagent session. The manager is the single consumer of events and
+ * folds them into the `SubagentSnapshot` everything else reads.
  */
 export interface SubagentSession {
   /** Current metadata snapshot. Updates also arrive as MetaChanged events. */
-  readonly meta: Effect.Effect<SubagentMeta>;
+  meta(): SubagentMeta;
   /**
-   * All activity, normalized. Ends when the session's scope closes. Every
-   * run started within the session terminates with a RunSettled event.
+   * Subscribe to all normalized activity. `onEnd` fires once when the session
+   * ends. Every run started within the session terminates with a RunSettled event.
    */
-  readonly events: Stream.Stream<SubagentEvent>;
+  subscribe(listener: (event: SubagentEvent) => void, onEnd?: () => void): () => void;
   /**
-   * Steer the active run, or start a fresh run when idle (v1 `manager.send`
-   * semantics — the "is a run active" decision is backend-native state).
+   * Steer the active run, or start a fresh run when idle.
    */
-  send(text: string): Effect.Effect<void, SendError>;
+  send(text: string): Promise<void>;
   /**
    * Interrupt the active run. Resolves once the backend acknowledges; the
-   * corresponding RunSettled(Interrupted) arrives on `events`. Callers bound
-   * this with a timeout and fall back to closing the session scope.
+   * corresponding RunSettled(Interrupted) arrives on the event channel.
    */
-  readonly interrupt: Effect.Effect<void>;
+  interrupt(): Promise<void>;
+  /**
+   * Tear down the underlying session or process and end the event channel.
+   * Safe to call more than once.
+   */
+  dispose(): Promise<void>;
 }
 
 export interface SubagentBackend {
   readonly name: BackendName;
   readonly capabilities: BackendCapabilities;
   /** Probe Pi backend availability. */
-  readonly available: Effect.Effect<boolean>;
+  available(): Promise<boolean>;
   /**
-   * Spawn a session. Scoped: closing the scope interrupts/kills the
-   * underlying session or process and ends `events`. Fire-and-forget
-   * semantics (background fibers, result delivery) live in the manager.
+   * Spawn a session. Calling `session.dispose()` interrupts/kills the
+   * underlying session or process and ends its event channel.
    */
-  spawn(task: SpawnTask): Effect.Effect<SubagentSession, SpawnError, Scope.Scope>;
+  spawn(task: SpawnTask): Promise<SubagentSession>;
 }
-
-/** Registry of all wired backends, keyed by name. */
-export class BackendRegistry extends Context.Service<BackendRegistry, ReadonlyMap<BackendName, SubagentBackend>>()(
-  "subagents/BackendRegistry",
-) {}

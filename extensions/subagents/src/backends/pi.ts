@@ -21,10 +21,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import path from "node:path";
 import { createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
-import type { Cause, Scope } from "effect";
-import { Effect, Queue, Stream } from "effect";
 import { Type } from "typebox";
-import type { SubagentBackend, SubagentSession } from "../backend.ts";
+import { EventChannel, type SubagentBackend, type SubagentSession } from "../backend.ts";
 import type { SpawnTask, SubagentEvent, SubagentMeta, TranscriptPart } from "../domain.ts";
 import { SendError, SpawnError } from "../domain.ts";
 import {
@@ -489,249 +487,248 @@ export function boundedError(error: unknown) {
   return (error instanceof Error ? error.message : String(error)).slice(0, 4096);
 }
 
-const makePiSession = (task: SpawnTask): Effect.Effect<SubagentSession, SpawnError, Scope.Scope> =>
-  Effect.gen(function* () {
-    const registry = task.parent.modelRegistry;
-    if (!registry) {
-      return yield* new SpawnError({
-        message: "pi backend requires the parent session's model registry.",
-      });
+async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
+  const registry = task.parent.modelRegistry;
+  if (!registry) {
+    throw new SpawnError({
+      message: "pi backend requires the parent session's model registry.",
+    });
+  }
+
+  let model: Model<any> | undefined;
+  try {
+    model = resolvePiModel(registry, task.model, task.parent.inheritedModel);
+  } catch (error) {
+    throw new SpawnError({ message: boundedError(error) });
+  }
+  // pi's thinking levels ARE the shared reasoning-effort scale.
+  const thinkingLevel = (task.reasoningEffort ?? task.parent.inheritedThinkingLevel) as ThinkingLevel | undefined;
+
+  let session: AgentSession;
+  try {
+    const { loader, settingsManager } = await createChildResources({
+      cwd: task.cwd,
+      projectTrusted: task.parent.projectTrusted,
+      extensionFactories: [capabilityGuardExtension(task.capability, task.childOptions?.tools), hideFusionSkill],
+      noSkills: task.childOptions?.skills === false,
+      noContextFiles: task.childOptions?.contextFiles === false,
+      noExtensions: task.childOptions?.extensions === false,
+    });
+    const sessionManager = task.resumeSessionFile
+      ? // Pi 1.8.0: without sessionDir, /new, /fork and /clone would leave the file's folder
+        // for the cwd default; passing the file's folder keeps the child's sessions together.
+        SessionManager.open(task.resumeSessionFile, path.dirname(task.resumeSessionFile), task.cwd)
+      : SessionManager.create(task.cwd, undefined, {
+          parentSession: task.parent.parentSessionFile,
+        });
+    if (!task.resumeSessionFile) {
+      for (const message of task.parent.inheritedMessages ?? []) {
+        sessionManager.appendMessage(message);
+      }
     }
-
-    const model = yield* Effect.try({
-      try: () => resolvePiModel(registry, task.model, task.parent.inheritedModel),
-      catch: (error) => new SpawnError({ message: boundedError(error) }),
+    const created = await createAgentSession({
+      cwd: task.cwd,
+      sessionManager,
+      settingsManager,
+      resourceLoader: loader,
+      model,
+      thinkingLevel,
+      customTools: createParentBridgeTools(task),
+      excludeTools: [...CHILD_EXCLUDED_TOOL_NAMES, ...capabilityExclusions(task.capability)],
     });
-    // pi's thinking levels ARE the shared reasoning-effort scale.
-    const thinkingLevel = (task.reasoningEffort ?? task.parent.inheritedThinkingLevel) as ThinkingLevel | undefined;
+    session = created.session;
+    // Start child extension session hooks/resources in headless mode.
+    try {
+      await session.bindExtensions({ mode: "print" });
+      restrictActiveTools(session, task.capability, task.childOptions?.tools);
+    } catch (error) {
+      await shutdownAndDisposeChildSession(session);
+      throw error;
+    }
+  } catch (error) {
+    throw new SpawnError({ message: boundedError(error) });
+  }
 
-    const session = yield* Effect.tryPromise({
-      try: async () => {
-        const { loader, settingsManager } = await createChildResources({
-          cwd: task.cwd,
-          projectTrusted: task.parent.projectTrusted,
-          extensionFactories: [capabilityGuardExtension(task.capability, task.childOptions?.tools), hideFusionSkill],
-          noSkills: task.childOptions?.skills === false,
-          noContextFiles: task.childOptions?.contextFiles === false,
-          noExtensions: task.childOptions?.extensions === false,
-        });
-        const sessionManager = task.resumeSessionFile
-          ? // Pi 1.8.0: without sessionDir, /new, /fork and /clone would leave the file's folder
-            // for the cwd default; passing the file's folder keeps the child's sessions together.
-            SessionManager.open(task.resumeSessionFile, path.dirname(task.resumeSessionFile), task.cwd)
-          : SessionManager.create(task.cwd, undefined, {
-              parentSession: task.parent.parentSessionFile,
-            });
-        if (!task.resumeSessionFile) {
-          for (const message of task.parent.inheritedMessages ?? []) {
-            sessionManager.appendMessage(message);
-          }
-        }
-        const { session } = await createAgentSession({
-          cwd: task.cwd,
-          sessionManager,
-          settingsManager,
-          resourceLoader: loader,
-          model,
-          thinkingLevel,
-          customTools: createParentBridgeTools(task),
-          excludeTools: [...CHILD_EXCLUDED_TOOL_NAMES, ...capabilityExclusions(task.capability)],
-        });
-        // Start child extension session hooks/resources in headless mode.
-        // A rejection here would otherwise leak the freshly created session:
-        // the scope finalizer that owns cleanup is only registered later.
-        try {
-          await session.bindExtensions({ mode: "print" });
-          restrictActiveTools(session, task.capability, task.childOptions?.tools);
-        } catch (error) {
-          await shutdownAndDisposeChildSession(session);
-          throw error;
-        }
-        return session;
-      },
-      catch: (error) => new SpawnError({ message: boundedError(error) }),
-    });
+  const state = {
+    closed: false,
+    /** prompt() rejection for the active run; folded into RunSettled. */
+    runError: undefined as string | undefined,
+    /** One terminal event per run: lifecycle, prompt-rejection, and abort
+     * fallbacks can all race to settle; the first wins. */
+    settled: false,
+    /** First message index of the current run; settlement reads only from here. */
+    runStartIndex: 0,
+  };
 
-    const state = {
-      closed: false,
-      /** prompt() rejection for the active run; folded into RunSettled. */
-      runError: undefined as string | undefined,
-      /** One terminal event per run: lifecycle, prompt-rejection, and abort
-       * fallbacks can all race to settle; the first wins. */
-      settled: false,
-      /** First message index of the current run; settlement reads only from here. */
-      runStartIndex: 0,
-    };
+  const events = new EventChannel<SubagentEvent>();
+  const emit = (event: SubagentEvent) => {
+    events.push(event);
+  };
 
-    const events = yield* Queue.make<SubagentEvent, Cause.Done>();
-    const emit = (event: SubagentEvent) => {
-      Queue.offerUnsafe(events, event);
-    };
+  // ask_parent waits for a person, not for work, so it keeps only cancellation.
+  const toolTimeout = createToolCallTimeoutGuard(undefined, new Set(["ask_parent"]));
+  toolTimeout.apply(session);
 
-    // ask_parent waits for a person, not for work, so it keeps only cancellation.
-    const toolTimeout = createToolCallTimeoutGuard(undefined, new Set(["ask_parent"]));
-    toolTimeout.apply(session);
+  const activeModel = (): Model<any> | undefined => {
+    const sessionModel = session.model;
+    const last = lastAssistantMessage(session.messages);
+    if (!last) return sessionModel;
+    if (sessionModel && (last.provider !== sessionModel.provider || last.model !== sessionModel.id)) {
+      // The session changed models after this assistant response.
+      return sessionModel;
+    }
+    return registry.find(last.provider, last.responseModel ?? last.model) ?? sessionModel;
+  };
 
-    const activeModel = (): Model<any> | undefined => {
-      const sessionModel = session.model;
-      const last = lastAssistantMessage(session.messages);
-      if (!last) return sessionModel;
-      if (sessionModel && (last.provider !== sessionModel.provider || last.model !== sessionModel.id)) {
-        // The session changed models after this assistant response.
-        return sessionModel;
-      }
-      return registry.find(last.provider, last.responseModel ?? last.model) ?? sessionModel;
-    };
-
-    const currentMeta = (): SubagentMeta => {
-      const m = activeModel();
-      return {
-        backend: "pi",
-        origin: task.origin,
-        modelLabel: m ? `${m.provider}/${m.id}` : undefined,
-        contextWindow: m?.contextWindow,
-        sessionFilePath: session.sessionFile,
-        nativeSessionId: session.sessionId,
-        agentType: task.agentType,
-        persona: task.persona,
-        capability: task.capability,
-        isolation: task.isolation,
-        worktree: task.worktree,
-        concurrencyGroup: task.concurrencyGroup,
-        resumedFrom: task.resumeSessionFile,
-      };
-    };
-
-    const emitUsage = () => {
-      const usage = session.getContextUsage();
-      emit({
-        _tag: "UsageChanged",
-        tokens: usage?.tokens ?? undefined,
-        contextWindow: activeModel()?.contextWindow ?? usage?.contextWindow,
-      });
-    };
-
-    const settle = () => {
-      if (state.settled) return;
-      state.settled = true;
-      emit({ _tag: "RunSettled", outcome: settledOutcome(session.messages, state.runStartIndex, state.runError) });
-    };
-
-    const handleEvent = (event: AgentSessionEvent) => {
-      if (state.closed) return;
-      switch (event.type) {
-        case "agent_start":
-          // Extensions may register tools between runs; guard new ones too.
-          restrictActiveTools(session, task.capability, task.childOptions?.tools);
-          toolTimeout.apply(session);
-          state.settled = false;
-          emit({ _tag: "RunStarted" });
-          break;
-        case "message_end":
-          translateSessionEvent(event, emit);
-          if (messageRole(event.message) === "assistant") {
-            emitUsage();
-            emit({ _tag: "MetaChanged", meta: currentMeta() });
-          }
-          break;
-        case "message_update":
-        case "tool_execution_start":
-        case "tool_execution_update":
-        case "tool_execution_end":
-        case "queue_update":
-          translateSessionEvent(event, emit);
-          break;
-        case "agent_settled":
-          settle();
-          break;
-      }
-    };
-    const unsubscribe = session.subscribe(handleEvent);
-
-    yield* Effect.addFinalizer(() =>
-      Effect.promise(async () => {
-        state.closed = true;
-        unsubscribe();
-        try {
-          session.clearQueue();
-        } catch {
-          // Continue with abort/dispose.
-        }
-        await waitBounded(session.abort(), CHILD_SHUTDOWN_TIMEOUT_MS);
-        await shutdownAndDisposeChildSession(session);
-        Queue.endUnsafe(events);
-      }),
-    );
-
-    /** Start a fresh run (v1 manager.run): fire-and-forget, errors -> events. */
-    const startRun = (text: string) => {
-      state.runError = undefined;
-      state.settled = false;
-      state.runStartIndex = session.messages.length;
-      emit({ _tag: "RunStarted" });
-      void session.prompt(text).catch((error) => {
-        state.runError = boundedError(error);
-        // Preflight failures may never start the agent lifecycle, so no
-        // agent_settled will arrive for them.
-        if (!session.isStreaming) settle();
-      });
-    };
-
-    // Session naming is best-effort.
-    yield* Effect.try(() => session.sessionManager.appendSessionInfo(`subagent: ${task.title}`)).pipe(Effect.ignore);
-
-    emit({ _tag: "MetaChanged", meta: currentMeta() });
-    startRun(task.prompt);
-
+  const currentMeta = (): SubagentMeta => {
+    const m = activeModel();
     return {
-      meta: Effect.sync(currentMeta),
-      events: Stream.fromQueue(events),
-      send: (text) =>
-        Effect.suspend((): Effect.Effect<void, SendError> => {
-          if (state.closed) {
-            return new SendError({ message: "Subagent session is closed." });
-          }
-          if (session.isStreaming) {
-            // Steer the active run via the SDK's queue; queue_update events
-            // render it, message_end(user) lands it in the transcript. A
-            // rejected steer is a real send failure, not a diagnostic.
-            return Effect.tryPromise({
-              try: () => session.steer(text),
-              catch: (error) => new SendError({ message: boundedError(error) }),
-            }).pipe(Effect.asVoid);
-          }
-          return Effect.sync(() => startRun(text));
-        }),
-      interrupt: Effect.promise(async () => {
-        if (state.closed) return;
+      backend: "pi",
+      origin: task.origin,
+      modelLabel: m ? `${m.provider}/${m.id}` : undefined,
+      contextWindow: m?.contextWindow,
+      sessionFilePath: session.sessionFile,
+      nativeSessionId: session.sessionId,
+      agentType: task.agentType,
+      persona: task.persona,
+      capability: task.capability,
+      isolation: task.isolation,
+      worktree: task.worktree,
+      concurrencyGroup: task.concurrencyGroup,
+      resumedFrom: task.resumeSessionFile,
+    };
+  };
+
+  const emitUsage = () => {
+    const usage = session.getContextUsage();
+    emit({
+      _tag: "UsageChanged",
+      tokens: usage?.tokens ?? undefined,
+      contextWindow: activeModel()?.contextWindow ?? usage?.contextWindow,
+    });
+  };
+
+  const settle = () => {
+    if (state.settled) return;
+    state.settled = true;
+    emit({ _tag: "RunSettled", outcome: settledOutcome(session.messages, state.runStartIndex, state.runError) });
+  };
+
+  const handleEvent = (event: AgentSessionEvent) => {
+    if (state.closed) return;
+    switch (event.type) {
+      case "agent_start":
+        // Extensions may register tools between runs; guard new ones too.
+        restrictActiveTools(session, task.capability, task.childOptions?.tools);
+        toolTimeout.apply(session);
+        state.settled = false;
+        emit({ _tag: "RunStarted" });
+        break;
+      case "message_end":
+        translateSessionEvent(event, emit);
+        if (messageRole(event.message) === "assistant") {
+          emitUsage();
+          emit({ _tag: "MetaChanged", meta: currentMeta() });
+        }
+        break;
+      case "message_update":
+      case "tool_execution_start":
+      case "tool_execution_update":
+      case "tool_execution_end":
+      case "queue_update":
+        translateSessionEvent(event, emit);
+        break;
+      case "agent_settled":
+        settle();
+        break;
+    }
+  };
+  const unsubscribe = session.subscribe(handleEvent);
+
+  let disposal: Promise<void> | undefined;
+  const dispose = () => {
+    if (disposal) return disposal;
+    disposal = (async () => {
+      state.closed = true;
+      unsubscribe();
+      try {
+        session.clearQueue();
+      } catch {
+        // Continue with abort/dispose.
+      }
+      await waitBounded(session.abort(), CHILD_SHUTDOWN_TIMEOUT_MS);
+      await shutdownAndDisposeChildSession(session);
+      events.end();
+    })();
+    return disposal;
+  };
+
+  /** Start a fresh run: fire-and-forget, errors -> events. */
+  const startRun = (text: string) => {
+    state.runError = undefined;
+    state.settled = false;
+    state.runStartIndex = session.messages.length;
+    emit({ _tag: "RunStarted" });
+    void session.prompt(text).catch((error) => {
+      state.runError = boundedError(error);
+      // Preflight failures may never start the agent lifecycle, so no
+      // agent_settled will arrive for them.
+      if (!session.isStreaming) settle();
+    });
+  };
+
+  // Session naming is best-effort.
+  try {
+    session.sessionManager.appendSessionInfo(`subagent: ${task.title}`);
+  } catch {
+    // Best-effort session name.
+  }
+
+  emit({ _tag: "MetaChanged", meta: currentMeta() });
+  startRun(task.prompt);
+
+  return {
+    meta: currentMeta,
+    subscribe: (listener, onEnd) => events.subscribe(listener, onEnd),
+    send: async (text) => {
+      if (state.closed) {
+        throw new SendError({ message: "Subagent session is closed." });
+      }
+      if (session.isStreaming) {
         try {
-          session.clearQueue();
-        } catch {
-          // Abort regardless.
+          await session.steer(text);
+        } catch (error) {
+          throw new SendError({ message: boundedError(error) });
         }
-        await session.abort().catch(() => undefined);
-        // Only resolve once streaming has actually stopped: reporting the
-        // interrupt as complete while the run keeps working would let the
-        // manager settle a run that is still mutating the workspace. The
-        // manager bounds this effect at 5s and force-disposes on timeout.
-        while (!state.closed && session.isStreaming) {
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        }
-        // No streaming run means no agent_settled will arrive; emit the
-        // terminal event (once) so the run cannot look running forever.
-        if (!state.closed && !state.settled) {
-          state.settled = true;
-          emit({ _tag: "RunSettled", outcome: { _tag: "Interrupted" } });
-        }
-      }),
-    } satisfies SubagentSession;
-  });
+        return;
+      }
+      startRun(text);
+    },
+    interrupt: async () => {
+      if (state.closed) return;
+      try {
+        session.clearQueue();
+      } catch {
+        // Abort regardless.
+      }
+      await session.abort().catch(() => undefined);
+      // Only resolve once streaming has actually stopped.
+      while (!state.closed && session.isStreaming) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      if (!state.closed && !state.settled) {
+        state.settled = true;
+        emit({ _tag: "RunSettled", outcome: { _tag: "Interrupted" } });
+      }
+    },
+    dispose,
+  } satisfies SubagentSession;
+}
 
 export const piBackend: SubagentBackend = {
   name: "pi",
   capabilities: { steering: true, modelSelection: true, reasoningEffort: true },
-  // In-process SDK: always available.
-  available: Effect.succeed(true),
+  available: async () => true,
   // Profiles choose the runtime; "process" runs the child as its own Pi process.
   spawn: (task) => (task.childOptions?.runtime === "process" ? makeProcessSession(task) : makePiSession(task)),
 };

@@ -2,22 +2,19 @@
  * Scripted Pi session used only by manager/UI tests. A stub session:
  *
  * - streams a plausible turn (thinking deltas, one fake tool cycle, text
- *   deltas, usage ramp, a final assistant message, RunSettled) over a few
- *   seconds so streaming UI, wait, and the footer counters are observable;
+ *   deltas, usage ramp, a final assistant message, RunSettled) so streaming
+ *   UI, wait, and footer counters are observable;
  * - supports send() while running (queued-steer rendering) and while idle
  *   (fresh run);
- * - supports interrupt (RunSettled Interrupted -> status "error", matching v1);
- * - fails the run when the prompt starts with "FAIL:" (error-path testing);
- * - appends every event to a JSONL "session file" in tmpdir so the
- *   "full transcript in session file" pointers resolve.
+ * - supports interrupt (RunSettled Interrupted);
+ * - fails the run when the prompt starts with "FAIL:";
+ * - appends every event to a JSONL "session file" in tmpdir.
  */
 
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Cause, Scope } from "effect";
-import { Duration, Effect, Fiber, Queue, Ref, Stream } from "effect";
-import type { SubagentBackend, SubagentSession } from "../src/backend.ts";
+import { EventChannel, type SubagentBackend, type SubagentSession } from "../src/backend.ts";
 import type { BackendName, QueuedMessage, SpawnTask, SubagentEvent, SubagentMeta } from "../src/domain.ts";
 import { SendError } from "../src/domain.ts";
 
@@ -41,8 +38,7 @@ export function makeStubBackend(profile: StubProfile): SubagentBackend {
       modelSelection: true,
       reasoningEffort: true,
     },
-    // Real impls probe binary-on-PATH / SDK import / credentials here.
-    available: Effect.succeed(true),
+    available: async () => true,
     spawn: (task) => makeStubSession(profile, task),
   };
 }
@@ -62,242 +58,202 @@ function chunked(text: string, size: number): string[] {
   return chunks;
 }
 
-const makeStubSession = (profile: StubProfile, task: SpawnTask): Effect.Effect<SubagentSession, never, Scope.Scope> =>
-  Effect.gen(function* () {
-    const sessionId = `stub-${profile.backend}-${++sessionCounter}`;
-    const sessionFile = path.join(STUB_DIR, `${sessionId}.jsonl`);
-
-    const state = {
-      meta: {
-        backend: profile.backend,
-        origin: task.origin,
-        modelLabel: task.model ?? profile.defaultModelLabel,
-        contextWindow: profile.contextWindow,
-        sessionFilePath: sessionFile,
-        nativeSessionId: sessionId,
-      } satisfies SubagentMeta as SubagentMeta,
-      pending: [] as string[],
-      turnCount: 0,
-      closed: false,
-      /** True between the driver dequeuing a prompt and registering its turn fiber. */
-      dispatching: false,
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new Error("aborted"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("aborted"));
     };
-
-    const events = yield* Queue.make<SubagentEvent, Cause.Done>();
-    const inbox = yield* Queue.make<string, Cause.Done>();
-    const activeTurn = yield* Ref.make<Fiber.Fiber<void> | undefined>(undefined);
-
-    const emit = (event: SubagentEvent) =>
-      Effect.suspend(() => {
-        try {
-          fs.appendFileSync(sessionFile, `${JSON.stringify(event)}\n`);
-        } catch {
-          // The fake session file is best-effort.
-        }
-        if (event._tag === "MetaChanged") {
-          state.meta = { ...state.meta, ...event.meta };
-        }
-        return Queue.offer(events, event);
-      }).pipe(Effect.asVoid);
-
-    const pause = Effect.sleep(Duration.millis(profile.cadenceMs));
-
-    const runTurn = (userText: string, turn: number) =>
-      Effect.gen(function* () {
-        yield* emit({ _tag: "RunStarted" });
-        const failing = userText.trimStart().startsWith("FAIL:");
-
-        const thinking = "Looking at the task and planning an approach...";
-        for (const delta of chunked(thinking, 16)) {
-          yield* emit({ _tag: "AssistantDelta", kind: "thinking", delta });
-          yield* pause;
-        }
-
-        const toolId = `${sessionId}-tool-${turn}`;
-        const argsPreview = `{"command":"ls ${task.cwd}"}`;
-        yield* emit({
-          _tag: "AssistantMessage",
-          parts: [
-            { type: "thinking", text: thinking },
-            {
-              type: "text",
-              text: `I'll run ${profile.toolName} to look around first.`,
-            },
-            { type: "toolCall", toolId, name: profile.toolName, argsPreview },
-          ],
-        });
-        yield* emit({
-          _tag: "ToolStart",
-          toolId,
-          name: profile.toolName,
-          argsPreview,
-        });
-        yield* pause;
-        yield* emit({
-          _tag: "ToolUpdate",
-          toolId,
-          outputPreview: "src docs package.json",
-        });
-        yield* pause;
-        yield* emit({
-          _tag: "ToolEnd",
-          toolId,
-          name: profile.toolName,
-          isError: false,
-          outputPreview: "src docs package.json",
-        });
-        yield* emit({
-          _tag: "UsageChanged",
-          tokens: Math.min(profile.contextWindow, 2400 * (turn + 1)),
-          contextWindow: profile.contextWindow,
-        });
-
-        if (failing) {
-          yield* pause;
-          yield* emit({
-            _tag: "RunSettled",
-            outcome: {
-              _tag: "Failed",
-              errorText: `[stub:${profile.backend}] task failed as requested by FAIL: prefix`,
-            },
-          });
-          return;
-        }
-
-        const finalText =
-          `[stub:${profile.backend}] completed: ${firstLine(userText).slice(0, 200)}\n\n` +
-          `This is a stubbed ${profile.backend} subagent turn ${turn + 1}. ` +
-          `The real backend integration will replace this scripted output.`;
-        for (const delta of chunked(finalText, 24)) {
-          yield* emit({ _tag: "AssistantDelta", kind: "text", delta });
-          yield* pause;
-        }
-        yield* emit({
-          _tag: "AssistantMessage",
-          parts: [{ type: "text", text: finalText }],
-        });
-        yield* emit({
-          _tag: "UsageChanged",
-          tokens: Math.min(profile.contextWindow, 2400 * (turn + 1) + 900),
-          contextWindow: profile.contextWindow,
-        });
-        yield* emit({
-          _tag: "RunSettled",
-          outcome: {
-            _tag: "Completed",
-            finalText,
-            usageRecords: [
-              {
-                provider: "test-provider",
-                model: "test-model",
-                usage: {
-                  input: 100 * (turn + 1),
-                  output: 10,
-                  cacheRead: 0,
-                  cacheWrite: 0,
-                  totalTokens: 100 * (turn + 1) + 10,
-                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-                },
-              },
-            ],
-          },
-        });
-      });
-
-    const queuedView = (): ReadonlyArray<QueuedMessage> =>
-      state.pending.map((text) => ({ text, kind: "steer" as const }));
-
-    // Driver: one turn at a time, in submission order. Turns run as child
-    // fibers so interrupt() stops the turn without killing the driver.
-    const driver = Effect.gen(function* () {
-      while (true) {
-        const text = yield* Queue.take(inbox);
-        state.dispatching = true;
-        state.pending.shift();
-        yield* emit({ _tag: "QueueChanged", queued: queuedView() });
-        yield* emit({ _tag: "UserMessage", text });
-        const turn = state.turnCount++;
-        const fiber = yield* Effect.forkChild(
-          runTurn(text, turn).pipe(
-            Effect.onInterrupt(() =>
-              emit({
-                _tag: "RunSettled",
-                outcome: { _tag: "Interrupted" },
-              }).pipe(Effect.ignore),
-            ),
-          ),
-        );
-        yield* Ref.set(activeTurn, fiber);
-        state.dispatching = false;
-        yield* Fiber.await(fiber);
-        yield* Ref.set(activeTurn, undefined);
-      }
-    });
-    yield* Effect.forkScoped(driver.pipe(Effect.ignore));
-
-    yield* Effect.addFinalizer(() =>
-      Effect.gen(function* () {
-        state.closed = true;
-        yield* Queue.end(inbox).pipe(Effect.ignore);
-        yield* Queue.end(events).pipe(Effect.ignore);
-      }),
-    );
-
-    const submit = (text: string) =>
-      Effect.gen(function* () {
-        if (state.closed) {
-          return yield* new SendError({
-            message: "Subagent session is closed.",
-          });
-        }
-        state.pending.push(text);
-        const busy = (yield* Ref.get(activeTurn)) !== undefined;
-        if (busy) {
-          // Show the queued steer line until the driver picks it up.
-          yield* emit({ _tag: "QueueChanged", queued: queuedView() });
-        }
-        yield* Queue.offer(inbox, text);
-      });
-
-    // Announce metadata, then kick off the initial run.
-    yield* Effect.try(() => fs.mkdirSync(STUB_DIR, { recursive: true })).pipe(
-      Effect.ignore, // The fake session file directory is best-effort.
-    );
-    yield* emit({ _tag: "MetaChanged", meta: state.meta });
-    // The session cannot be closed yet, so the initial submit cannot fail.
-    yield* submit(task.prompt).pipe(Effect.orDie);
-
-    return {
-      meta: Effect.sync(() => state.meta),
-      events: Stream.fromQueue(events),
-      send: submit,
-      interrupt: Effect.gen(function* () {
-        // Drop queued prompts so interrupting cannot immediately start
-        // another turn, then stop the active turn. A prompt may be mid-flight
-        // between the driver dequeuing it and registering its fiber, so wait
-        // that window out instead of silently missing the turn.
-        const cleared = yield* Queue.clear(inbox).pipe(Effect.orElseSucceed(() => []));
-        state.pending = [];
-        yield* emit({ _tag: "QueueChanged", queued: [] });
-        while (true) {
-          const fiber = yield* Ref.get(activeTurn);
-          if (fiber) {
-            yield* Fiber.interrupt(fiber);
-            return;
-          }
-          if (!state.dispatching) {
-            // No turn ever started. If we cancelled queued prompts, the run
-            // still needs a terminal event or it would look running forever.
-            if (cleared.length > 0) {
-              yield* emit({
-                _tag: "RunSettled",
-                outcome: { _tag: "Interrupted" },
-              });
-            }
-            return;
-          }
-          yield* Effect.sleep(Duration.millis(5));
-        }
-      }),
-    } satisfies SubagentSession;
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+async function makeStubSession(profile: StubProfile, task: SpawnTask): Promise<SubagentSession> {
+  const sessionId = `stub-${profile.backend}-${++sessionCounter}`;
+  const sessionFile = path.join(STUB_DIR, `${sessionId}.jsonl`);
+
+  const state = {
+    meta: {
+      backend: profile.backend,
+      origin: task.origin,
+      modelLabel: task.model ?? profile.defaultModelLabel,
+      contextWindow: profile.contextWindow,
+      sessionFilePath: sessionFile,
+      nativeSessionId: sessionId,
+    } satisfies SubagentMeta as SubagentMeta,
+    pending: [] as string[],
+    turnCount: 0,
+    closed: false,
+    activeController: undefined as AbortController | undefined,
+    activeTurn: undefined as Promise<void> | undefined,
+  };
+
+  const events = new EventChannel<SubagentEvent>();
+  const emit = (event: SubagentEvent) => {
+    try {
+      fs.appendFileSync(sessionFile, `${JSON.stringify(event)}\n`);
+    } catch {
+      // The fake session file is best-effort.
+    }
+    if (event._tag === "MetaChanged") {
+      state.meta = { ...state.meta, ...event.meta };
+    }
+    events.push(event);
+  };
+
+  const queuedView = (): ReadonlyArray<QueuedMessage> =>
+    state.pending.map((text) => ({ text, kind: "steer" as const }));
+
+  const runTurn = async (userText: string, turn: number, signal: AbortSignal) => {
+    const pause = () => sleep(profile.cadenceMs, signal);
+    emit({ _tag: "RunStarted" });
+    const failing = userText.trimStart().startsWith("FAIL:");
+
+    const thinking = "Looking at the task and planning an approach...";
+    for (const delta of chunked(thinking, 16)) {
+      emit({ _tag: "AssistantDelta", kind: "thinking", delta });
+      await pause();
+    }
+
+    const toolId = `${sessionId}-tool-${turn}`;
+    const argsPreview = `{"command":"ls ${task.cwd}"}`;
+    emit({
+      _tag: "AssistantMessage",
+      parts: [
+        { type: "thinking", text: thinking },
+        { type: "text", text: `I'll run ${profile.toolName} to look around first.` },
+        { type: "toolCall", toolId, name: profile.toolName, argsPreview },
+      ],
+    });
+    emit({ _tag: "ToolStart", toolId, name: profile.toolName, argsPreview });
+    await pause();
+    emit({ _tag: "ToolUpdate", toolId, outputPreview: "src docs package.json" });
+    await pause();
+    emit({ _tag: "ToolEnd", toolId, name: profile.toolName, isError: false, outputPreview: "src docs package.json" });
+    emit({
+      _tag: "UsageChanged",
+      tokens: Math.min(profile.contextWindow, 2400 * (turn + 1)),
+      contextWindow: profile.contextWindow,
+    });
+
+    if (failing) {
+      await pause();
+      emit({
+        _tag: "RunSettled",
+        outcome: {
+          _tag: "Failed",
+          errorText: `[stub:${profile.backend}] task failed as requested by FAIL: prefix`,
+        },
+      });
+      return;
+    }
+
+    const finalText =
+      `[stub:${profile.backend}] completed: ${firstLine(userText).slice(0, 200)}\n\n` +
+      `This is a stubbed ${profile.backend} subagent turn ${turn + 1}. ` +
+      `The real backend integration will replace this scripted output.`;
+    for (const delta of chunked(finalText, 24)) {
+      emit({ _tag: "AssistantDelta", kind: "text", delta });
+      await pause();
+    }
+    emit({ _tag: "AssistantMessage", parts: [{ type: "text", text: finalText }] });
+    emit({
+      _tag: "UsageChanged",
+      tokens: Math.min(profile.contextWindow, 2400 * (turn + 1) + 900),
+      contextWindow: profile.contextWindow,
+    });
+    emit({
+      _tag: "RunSettled",
+      outcome: {
+        _tag: "Completed",
+        finalText,
+        usageRecords: [
+          {
+            provider: "test-provider",
+            model: "test-model",
+            usage: {
+              input: 100 * (turn + 1),
+              output: 10,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 100 * (turn + 1) + 10,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+          },
+        ],
+      },
+    });
+  };
+
+  let draining = false;
+  const drain = () => {
+    if (draining || state.closed) return;
+    draining = true;
+    void (async () => {
+      try {
+        while (!state.closed && state.pending.length > 0) {
+          const text = state.pending.shift()!;
+          emit({ _tag: "QueueChanged", queued: queuedView() });
+          emit({ _tag: "UserMessage", text });
+          const turn = state.turnCount++;
+          const controller = new AbortController();
+          state.activeController = controller;
+          const run = runTurn(text, turn, controller.signal).catch(() => {
+            if (!state.closed) emit({ _tag: "RunSettled", outcome: { _tag: "Interrupted" } });
+          });
+          state.activeTurn = run;
+          await run;
+          state.activeController = undefined;
+          state.activeTurn = undefined;
+        }
+      } finally {
+        draining = false;
+      }
+    })();
+  };
+
+  const submit = async (text: string) => {
+    if (state.closed) throw new SendError({ message: "Subagent session is closed." });
+    state.pending.push(text);
+    if (state.activeTurn) emit({ _tag: "QueueChanged", queued: queuedView() });
+    drain();
+  };
+
+  try {
+    fs.mkdirSync(STUB_DIR, { recursive: true });
+  } catch {
+    // Best-effort.
+  }
+  emit({ _tag: "MetaChanged", meta: state.meta });
+  await submit(task.prompt);
+
+  return {
+    meta: () => state.meta,
+    subscribe: (listener, onEnd) => events.subscribe(listener, onEnd),
+    send: submit,
+    interrupt: async () => {
+      const hadQueued = state.pending.length > 0;
+      state.pending = [];
+      emit({ _tag: "QueueChanged", queued: [] });
+      if (state.activeController) {
+        state.activeController.abort();
+        await state.activeTurn;
+      } else if (hadQueued) {
+        emit({ _tag: "RunSettled", outcome: { _tag: "Interrupted" } });
+      }
+    },
+    dispose: async () => {
+      state.closed = true;
+      state.pending = [];
+      state.activeController?.abort();
+      await state.activeTurn?.catch(() => undefined);
+      events.end();
+    },
+  };
+}

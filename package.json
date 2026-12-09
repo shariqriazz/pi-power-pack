@@ -1,6 +1,6 @@
 {
   "name": "pi-power-pack",
-  "version": "0.11.5",
+  "version": "0.11.6",
   "description": "Subagents, background terminals, smart compaction, goals, a task list, ask_user, image, video, and audio understanding, WebP images, and web search for the Pi coding agent. Formerly shariq-pi-extensions.",
   "license": "MIT",
   "author": "Shariq Riaz",
@@ -91,7 +91,6 @@
   },
   "dependencies": {
     "@lydell/node-pty": "^1.1.0",
-    "effect": "4.0.0",
     "node-html-markdown": "^2.0.0",
     "node-html-parser": "^6.1.13",
     "sharp": "^0.35.5"

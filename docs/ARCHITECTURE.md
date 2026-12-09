@@ -32,7 +32,6 @@ Tool descriptions, parameter descriptions, prompt snippets, and prompt guideline
 Pi packages (`@earendil-works/pi-*`) and `typebox` are optional peer dependencies; Pi provides them at runtime. Pinned development dependencies give typechecking and tests a reproducible API surface. Third-party runtime modules are normal dependencies:
 
 - `@lydell/node-pty` runs background terminals;
-- `effect` runs the subagent lifecycle;
 - `node-html-markdown` and `node-html-parser` turn fetched HTML into Markdown for Web Fetch;
 - `sharp` converts, crops, and resizes images for Media Understanding and WebP Images.
 

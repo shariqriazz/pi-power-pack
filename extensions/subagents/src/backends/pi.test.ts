@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { resolvePiModel, settledOutcome } from "./pi.ts";
+import { EventChannel } from "../backend.ts";
+import childBridge, { BRIDGE_MARK, CHILD_BRIDGE_ENV, CHILD_CAPABILITY_ENV, CHILD_ENV } from "../child-bridge.ts";
+import { childToolAllowed, resolvePiModel, settledOutcome } from "./pi.ts";
+import { childArgs } from "./pi-process.ts";
 
 const customModel = {
   provider: "openrouter",
@@ -72,4 +75,101 @@ test("settledOutcome sums a run's usage per model since its start", () => {
   // A run without assistant usage attaches no records.
   const empty = settledOutcome([{ role: "user", content: "x" }], 0, undefined);
   assert.equal((empty as { usageRecords?: unknown }).usageRecords, undefined);
+});
+
+test("EventChannel replays buffered startup events and notifies onEnd once", () => {
+  const channel = new EventChannel<string>();
+  channel.push("first");
+  channel.push("second");
+  const seen: string[] = [];
+  let ended = 0;
+  channel.subscribe(
+    (event) => seen.push(event),
+    () => ended++,
+  );
+  channel.push("third");
+  channel.end();
+  channel.push("ignored");
+  channel.end();
+  assert.deepEqual(seen, ["first", "second", "third"]);
+  assert.equal(ended, 1);
+});
+
+test("process-runtime bridge preserves answers starting with 'error:' and enforces capability parity", async () => {
+  const saved = {
+    child: process.env[CHILD_ENV],
+    cap: process.env[CHILD_CAPABILITY_ENV],
+    bridge: process.env[CHILD_BRIDGE_ENV],
+  };
+  process.env[CHILD_ENV] = "1";
+  process.env[CHILD_CAPABILITY_ENV] = "read-only";
+  process.env[CHILD_BRIDGE_ENV] = "1";
+  try {
+    const tools = new Map<string, any>();
+    const hooks = new Map<string, (...args: any[]) => any>();
+    childBridge({
+      on: (name: string, handler: any) => hooks.set(name, handler),
+      registerTool: (tool: any) => tools.set(tool.name, tool),
+      getActiveTools: () => ["read", "bash", "write", "ask_parent"],
+      setActiveTools: () => {},
+    } as never);
+
+    // Capability guard blocks write/bash identically to in-process childToolAllowed().
+    assert.equal(childToolAllowed("read", "read-only"), true);
+    assert.equal(childToolAllowed("bash", "read-only"), false);
+    assert.equal(hooks.get("tool_call")!({ toolName: "read" }), undefined);
+    assert.equal(hooks.get("tool_call")!({ toolName: "bash" })?.block, true);
+
+    // JSON bridge envelope keeps literal answers beginning with "error:" intact.
+    const askTool = tools.get("ask_parent");
+    const reply = await askTool.execute("t1", { question: "What failed?" }, undefined, undefined, {
+      ui: {
+        input: async (prompt: string) => {
+          assert.ok(prompt.startsWith(BRIDGE_MARK));
+          return JSON.stringify({ ok: true, value: "error: ECONNREFUSED on port 5432" });
+        },
+      },
+    });
+    assert.match(reply.content[0].text, /error: ECONNREFUSED on port 5432/);
+
+    // Explicit { ok: false, error } rejects cleanly.
+    await assert.rejects(
+      askTool.execute("t2", { question: "Blocked?" }, undefined, undefined, {
+        ui: {
+          input: async () => JSON.stringify({ ok: false, error: "parent cancelled" }),
+        },
+      }),
+      /parent cancelled/,
+    );
+  } finally {
+    for (const [k, v] of [
+      [CHILD_ENV, saved.child],
+      [CHILD_CAPABILITY_ENV, saved.cap],
+      [CHILD_BRIDGE_ENV, saved.bridge],
+    ] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+
+  const args = childArgs(
+    {
+      prompt: "inspect",
+      title: "review",
+      origin: "model",
+      cwd: "/tmp",
+      capability: "read-only",
+      agentType: "explore",
+      isolation: "none",
+      maxConcurrent: 4,
+      childOptions: { runtime: "process", skills: false, contextFiles: false, extensions: false },
+      parent: { parentCwd: "/tmp", projectTrusted: false },
+    },
+    customModel,
+    undefined,
+  );
+  assert.ok(args.includes("--no-approve"));
+  assert.ok(args.includes("--no-skills"));
+  assert.ok(args.includes("--no-context-files"));
+  assert.ok(args.includes("--no-extensions"));
 });

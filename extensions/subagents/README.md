@@ -157,5 +157,4 @@ Lifecycle tools render as compact cards with expandable detail. Running children
 - `src/catalog.ts`: global resumable-agent catalog
 - `src/context.ts`: context forks and profile prompt assembly
 - `src/worktree.ts`: worktree creation, inspection, preflight, integration, and cleanup
-- `src/runtime.ts`: managed runtime and backend registry
 - `src/ui/`: dashboard, transcript, and takeover views

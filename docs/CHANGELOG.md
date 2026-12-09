@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.11.6] - 2026-12-09
+
+- Subagents: removed the `effect` 4.0.0 runtime dependency in favor of a plain TypeScript manager and buffered event channel, deleting `src/runtime.ts`; added `set_session_name`, `responseModel` lookup, and 3-minute per-tool timeouts to the process runtime for parity with in-process children, plus dual-runtime parity tests.
+- Context Usage: excluded tools hidden by Pi 1.8's `codemode.mode: "only"` (and non-direct exposures) from declared tool schema token counts, and collapsed the six `lib/` helper files into one `helpers.ts` without dead exports.
+- Tests: added real `AgentSession` + Pi faux-provider contract tests covering `goal` aborts and `settlementDelivery` pre-settlement continuations.
+
 ## [0.11.5] - 2026-12-09
 
 - Settlement holds release on session switches/forks, abort signals, and a bounded deadline instead of wedging Pi when a held background terminal stays open.

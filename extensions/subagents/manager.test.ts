@@ -1,19 +1,16 @@
 /**
- * End-to-end smoke tests: manager behavior through a real ManagedRuntime,
- * exactly as the tool handlers drive it. The registry is test-only: scripted
- * a scripted Pi stub backend. Production uses the real in-process Pi backend.
+ * End-to-end smoke tests for SubagentManager using a scripted Pi stub backend.
+ * Production uses the real in-process/process Pi backend.
  */
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Effect, Layer, ManagedRuntime } from "effect";
-import { BackendRegistry, type SubagentBackend } from "./src/backend.ts";
+import type { SubagentBackend } from "./src/backend.ts";
 import { makeStubBackend } from "./test-support/stub.ts";
 import type { BackendName, ParentContext, SpawnTask } from "./src/domain.ts";
-import { SubagentManager, SubagentManagerLive, type SubagentManagerShape } from "./src/manager.ts";
-import { runTool } from "./src/runtime.ts";
+import { createSubagentManager, type SubagentManagerShape } from "./src/manager.ts";
 
-const TestRegistryLive = Layer.sync(BackendRegistry, () => {
+function createTestManager() {
   const backends: SubagentBackend[] = [
     makeStubBackend({
       backend: "pi",
@@ -23,10 +20,10 @@ const TestRegistryLive = Layer.sync(BackendRegistry, () => {
       cadenceMs: 30,
     }),
   ];
-  return new Map<BackendName, SubagentBackend>(backends.map((backend) => [backend.name, backend]));
-});
-
-const createTestRuntime = () => ManagedRuntime.make(SubagentManagerLive.pipe(Layer.provide(TestRegistryLive)));
+  return createSubagentManager(
+    new Map<BackendName, SubagentBackend>(backends.map((backend) => [backend.name, backend])),
+  );
+}
 
 const parent: ParentContext = {
   parentCwd: process.cwd(),
@@ -47,15 +44,12 @@ function task(prompt: string): SpawnTask {
   };
 }
 
-async function withManager(
-  run: (manager: SubagentManagerShape, runtime: ReturnType<typeof createTestRuntime>) => Promise<void>,
-) {
-  const runtime = createTestRuntime();
+async function withManager(run: (manager: SubagentManagerShape) => Promise<void>) {
+  const manager = createTestManager();
   try {
-    const manager = await runtime.runPromise(SubagentManager);
-    await run(manager, runtime);
+    await run(manager);
   } finally {
-    await runtime.dispose();
+    await manager.disposeAll();
   }
 }
 
@@ -66,16 +60,16 @@ test("active read model excludes persisted historical snapshots", async () => {
 });
 
 test("stub subagent completes and delivers a final result", async () => {
-  await withManager(async (manager, runtime) => {
+  await withManager(async (manager) => {
     const settled: Array<{ id: string; consumed: boolean }> = [];
     manager.view.setOnSettled((snap, consumed) => settled.push({ id: snap.id, consumed }));
 
-    const snap = await runTool(runtime, manager.spawn("pi", task("Say hello to the tests")));
+    const snap = await manager.spawn("pi", task("Say hello to the tests"));
     assert.equal(snap.status, "running");
     assert.equal(snap.backend, "pi");
     assert.ok(snap.meta.sessionFilePath);
 
-    await runTool(runtime, manager.waitFor([snap.id]));
+    await manager.waitFor([snap.id]);
     const done = manager.view.get(snap.id);
     assert.ok(done);
     assert.equal(done.status, "done");
@@ -88,11 +82,11 @@ test("stub subagent completes and delivers a final result", async () => {
 });
 
 test("FAIL: prompts settle as errors; unconsumed settles are delivered", async () => {
-  await withManager(async (manager, runtime) => {
+  await withManager(async (manager) => {
     const settled: Array<{ id: string; consumed: boolean }> = [];
     manager.view.setOnSettled((snap, consumed) => settled.push({ id: snap.id, consumed }));
 
-    const snap = await runTool(runtime, manager.spawn("pi", task("FAIL: blow up please")));
+    const snap = await manager.spawn("pi", task("FAIL: blow up please"));
     // Poll without wait-interest so the settle is delivered unconsumed.
     while (manager.view.get(snap.id)?.status === "running") {
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -104,17 +98,16 @@ test("FAIL: prompts settle as errors; unconsumed settles are delivered", async (
   });
 });
 
-test("runtime disposal persists running agents as interrupted without delivering them", async () => {
-  const runtime = createTestRuntime();
-  const manager = await runtime.runPromise(SubagentManager);
+test("manager disposal persists running agents as interrupted without delivering them", async () => {
+  const manager = createTestManager();
   const settled: Array<{ status: string; consumed: boolean; error?: string }> = [];
   manager.view.setOnSettled((snap, consumed) => {
     settled.push({ status: snap.status, consumed, error: snap.errorText });
   });
-  const snap = await runTool(runtime, manager.spawn("pi", task("Long running shutdown task")));
+  const snap = await manager.spawn("pi", task("Long running shutdown task"));
   assert.equal(snap.status, "running");
 
-  await runtime.dispose();
+  await manager.disposeAll();
 
   assert.deepEqual(settled, [{ status: "cancelled", consumed: true, error: "Run was aborted" }]);
   assert.equal(snap.status, "cancelled");
@@ -122,53 +115,44 @@ test("runtime disposal persists running agents as interrupted without delivering
 });
 
 test("cancel interrupts a running stub subagent", async () => {
-  await withManager(async (manager, runtime) => {
-    const snap = await runTool(runtime, manager.spawn("pi", task("Long running task")));
-    const report = await runTool(runtime, manager.cancel([snap.id]));
+  await withManager(async (manager) => {
+    const snap = await manager.spawn("pi", task("Long running task"));
+    const report = await manager.cancel([snap.id]);
     assert.deepEqual(report, [{ id: snap.id, title: "test", status: "cancelled", cancelled: true }]);
     assert.equal(manager.view.get(snap.id)?.errorText, "Run was aborted");
   });
 });
 
 test("the concurrency cap rejects a fifth running subagent", async () => {
-  await withManager(async (manager, runtime) => {
-    const spawns = await runTool(
-      runtime,
-      Effect.forEach([1, 2, 3, 4], (n) => manager.spawn("pi", task(`Task ${n}`)), { concurrency: "unbounded" }),
-    );
+  await withManager(async (manager) => {
+    const spawns = await Promise.all([1, 2, 3, 4].map((n) => manager.spawn("pi", task(`Task ${n}`))));
     assert.equal(spawns.length, 4);
-    await assert.rejects(runTool(runtime, manager.spawn("pi", task("Task 5"))), /Max 4 Pi subagents/);
+    await assert.rejects(manager.spawn("pi", task("Task 5")), /Max 4 Pi subagents/);
   });
 });
 
 test("concurrency groups enforce independent project pools", async () => {
-  await withManager(async (manager, runtime) => {
+  await withManager(async (manager) => {
     const grouped = (prompt: string, group: string): SpawnTask => ({
       ...task(prompt),
       maxConcurrent: 1,
       concurrencyGroup: group,
     });
-    await runTool(runtime, manager.spawn("pi", grouped("Project A", "project-a")));
-    await runTool(runtime, manager.spawn("pi", grouped("Project B", "project-b")));
-    await assert.rejects(
-      runTool(runtime, manager.spawn("pi", grouped("Project A second", "project-a"))),
-      /Max 1 Pi subagents/,
-    );
+    await manager.spawn("pi", grouped("Project A", "project-a"));
+    await manager.spawn("pi", grouped("Project B", "project-b"));
+    await assert.rejects(manager.spawn("pi", grouped("Project A second", "project-a")), /Max 1 Pi subagents/);
   });
 });
 
 test("batch spawn returns running children without consuming their eventual results", async () => {
-  await withManager(async (manager, runtime) => {
+  await withManager(async (manager) => {
     const settled: Array<{ id: string; consumed: boolean }> = [];
     manager.view.setOnSettled((snap, consumed) => settled.push({ id: snap.id, consumed }));
 
-    const spawned = await runTool(runtime, manager.spawnBatch("pi", [task("Task 1"), task("Task 2"), task("Task 3")]));
+    const spawned = await manager.spawnBatch("pi", [task("Task 1"), task("Task 2"), task("Task 3")]);
     assert.equal(spawned.length, 3);
     assert.ok(spawned.every((snapshot) => snapshot.status === "running"));
-    await assert.rejects(
-      runTool(runtime, manager.spawnBatch("pi", [task("Task 4"), task("Task 5")])),
-      /Cannot start 2 tasks atomically/,
-    );
+    await assert.rejects(manager.spawnBatch("pi", [task("Task 4"), task("Task 5")]), /Cannot start 2 tasks atomically/);
     assert.equal(manager.view.size(), 3);
 
     while (manager.view.list().some((snapshot) => snapshot.status === "running")) {
@@ -180,33 +164,26 @@ test("batch spawn returns running children without consuming their eventual resu
 });
 
 test("idle restarts respect the concurrency cap", async () => {
-  await withManager(async (manager, runtime) => {
-    // Settle one subagent, then fill all four slots with running ones.
-    const settled = await runTool(runtime, manager.spawn("pi", task("early finisher")));
-    await runTool(runtime, manager.waitFor([settled.id]));
-    await runTool(
-      runtime,
-      Effect.forEach([1, 2, 3, 4], (n) => manager.spawn("pi", task(`Task ${n}`)), { concurrency: "unbounded" }),
-    );
-    // Restarting the settled one would be a fifth concurrent run.
-    await assert.rejects(runTool(runtime, manager.send(settled.id, "go again")), /Max 4 Pi subagents/);
+  await withManager(async (manager) => {
+    const settled = await manager.spawn("pi", task("early finisher"));
+    await manager.waitFor([settled.id]);
+    await Promise.all([1, 2, 3, 4].map((n) => manager.spawn("pi", task(`Task ${n}`))));
+    await assert.rejects(manager.send(settled.id, "go again"), /Max 4 Pi subagents/);
     assert.equal(manager.view.get(settled.id)?.status, "done");
   });
 });
 
 test("send steers an idle subagent into another turn", async () => {
-  await withManager(async (manager, runtime) => {
-    const snap = await runTool(runtime, manager.spawn("pi", task("First turn")));
-    await runTool(runtime, manager.waitFor([snap.id]));
+  await withManager(async (manager) => {
+    const snap = await manager.spawn("pi", task("First turn"));
+    await manager.waitFor([snap.id]);
     const afterFirst = manager.view.get(snap.id);
     assert.equal(afterFirst?.status, "done");
 
-    await runTool(runtime, manager.send(snap.id, "Second turn"));
-    // Readers such as send_message and check_agent see the restart at once, not the previous result.
+    await manager.send(snap.id, "Second turn");
+    // Readers see the restart immediately, not the previous result.
     assert.equal(manager.view.get(snap.id)?.status, "running");
-    // An immediate wait must observe the reserved restart rather than returning
-    // the previous turn before RunStarted reaches the event pump.
-    await runTool(runtime, manager.waitFor([snap.id]));
+    await manager.waitFor([snap.id]);
     const afterSecond = manager.view.get(snap.id);
     assert.equal(afterSecond?.status, "done");
     assert.match(afterSecond?.finalText ?? "", /Second turn/);
@@ -214,17 +191,17 @@ test("send steers an idle subagent into another turn", async () => {
 });
 
 test("a settled run's usage reaches the usage hook once per run", async () => {
-  await withManager(async (manager, runtime) => {
+  await withManager(async (manager) => {
     const records: Array<{ id: string; input: number }> = [];
     manager.view.setOnUsage((snap, usage) => {
       for (const record of usage) records.push({ id: snap.id, input: record.usage.input });
     });
-    const snap = await runTool(runtime, manager.spawn("pi", task("usage accounting")));
-    await runTool(runtime, manager.waitFor([snap.id]));
+    const snap = await manager.spawn("pi", task("usage accounting"));
+    await manager.waitFor([snap.id]);
     assert.deepEqual(records, [{ id: snap.id, input: 100 }]);
     // A second run reports only its own usage, not the first run's again.
-    await runTool(runtime, manager.send(snap.id, "again"));
-    await runTool(runtime, manager.waitFor([snap.id]));
+    await manager.send(snap.id, "again");
+    await manager.waitFor([snap.id]);
     assert.deepEqual(records, [
       { id: snap.id, input: 100 },
       { id: snap.id, input: 200 },

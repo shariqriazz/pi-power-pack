@@ -170,3 +170,49 @@ test("parses the Pi 1.0 structured system prompt without double counting", () =>
   );
   assert.equal(internals.parseContextSections(prompt, 4).length, 1);
 });
+
+test("excludes direct tools hidden by codemode.mode=only and matches Claude 5.x heuristic", () => {
+  const heuristic = internals.resolveHeuristic(
+    { provider: "anthropic", id: "claude-opus-5-5", api: "anthropic-messages" },
+    {},
+  );
+  assert.equal(heuristic.label, "Claude 4.7+ heuristic");
+  assert.equal(heuristic.textDenominator, 2.6);
+
+  const snapshot = internals.buildSnapshot(
+    {
+      getActiveTools: () => ["codemode", "read", "ask_user"],
+      getSettings: () => ({ codemode: { mode: "only" } }),
+      getAllTools: () => [
+        {
+          name: "codemode",
+          description: "Run scripts",
+          exposure: "model-only",
+          parameters: { type: "object", properties: {} },
+          sourceInfo: { source: "builtin" },
+        },
+        {
+          name: "read",
+          description: "Read files",
+          exposure: "direct",
+          parameters: { type: "object", properties: { path: { type: "string" } } },
+          sourceInfo: { source: "builtin" },
+        },
+        {
+          name: "ask_user",
+          description: "Ask user",
+          exposure: "model-only",
+          parameters: { type: "object", properties: {} },
+          sourceInfo: { source: "extension" },
+        },
+      ],
+    } as never,
+    () => "You are Pi.",
+  );
+  assert.deepEqual(
+    snapshot.tools.map((tool) => tool.name),
+    ["codemode", "ask_user"],
+  );
+  const toolsSection = snapshot.sections.find((section) => section.id === "tools");
+  assert.match(toolsSection?.title ?? "", /Tools \(2\/3 declared\)/);
+});

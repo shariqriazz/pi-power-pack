@@ -12,12 +12,26 @@ import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
-import { stripAnsi } from "./lib/ansi.ts";
-import { isJsonObject, positiveNumberValue, stringValue, type JsonValue } from "./lib/boundary.ts";
-import { findContainerBy, isResourceRow, RESOURCE_HEADER_RE, type ContainerLike } from "./lib/chat.ts";
-import { configPaths, expandHomePath, readJsonConfig } from "./lib/config.ts";
-import { compactCount } from "./lib/fmt.ts";
-import { ELLIPSIS, GLYPH, SEP, ink, panelHeader } from "./lib/style.ts";
+import {
+  compactCount,
+  configPaths,
+  ELLIPSIS,
+  expandHomePath,
+  findContainerBy,
+  GLYPH,
+  ink,
+  isJsonObject,
+  isResourceRow,
+  panelHeader,
+  positiveNumberValue,
+  readJsonConfig,
+  RESOURCE_HEADER_RE,
+  SEP,
+  stringValue,
+  stripAnsi,
+  type ContainerLike,
+  type JsonValue,
+} from "./helpers.ts";
 
 type ViewMode = "summary" | "compact" | "expanded";
 
@@ -1041,18 +1055,35 @@ function buildToolDisplayEstimate(tool: ToolSummary, heuristic: ResolvedHeuristi
   return { tokens: estimateCharsAsTokens(chars, heuristic.toolDenominator), chars };
 }
 
+function isHiddenByCodemode(tool: ToolInfo, activeNames: ReadonlySet<string>, codemodeOnly: boolean): boolean {
+  const exposure = (tool as { exposure?: string }).exposure;
+  if (exposure === "codemode" || exposure === "deferred" || exposure === "hidden") return true;
+  if (codemodeOnly && activeNames.has("codemode") && (exposure === undefined || exposure === "direct")) {
+    return tool.name !== "codemode";
+  }
+  return false;
+}
+
 function buildToolsSection(
   pi: ExtensionAPI,
   heuristic: ResolvedHeuristic,
 ): { section?: PrefixSection; tools: ToolSummary[] } {
   const activeNames = new Set(pi.getActiveTools());
   const allTools = pi.getAllTools();
-  const activeToolInfos = allTools.filter((tool) => activeNames.has(tool.name));
+  const codemodeOnly =
+    (pi as { getSettings?: () => { codemode?: { mode?: string } } }).getSettings?.()?.codemode?.mode === "only";
+  const declaredToolInfos = allTools.filter(
+    (tool) => activeNames.has(tool.name) && !isHiddenByCodemode(tool, activeNames, codemodeOnly),
+  );
+  const codemodeHiddenTools = allTools
+    .filter((tool) => activeNames.has(tool.name) && isHiddenByCodemode(tool, activeNames, codemodeOnly))
+    .map(summarizeTool)
+    .sort((a, b) => a.name.localeCompare(b.name));
   const inactiveTools = allTools
     .filter((tool) => !activeNames.has(tool.name))
     .map(summarizeTool)
     .sort((a, b) => a.name.localeCompare(b.name));
-  const tools = activeToolInfos.map(summarizeTool);
+  const tools = declaredToolInfos.map(summarizeTool);
   if (tools.length === 0) return { tools };
 
   const numerator = buildToolNumerator(tools, heuristic);
@@ -1071,6 +1102,11 @@ function buildToolsSection(
       name: tool.name,
       tokens: estimate.tokens,
       desc: tool.description,
+    })),
+    ...codemodeHiddenTools.map((tool) => ({
+      name: tool.name,
+      desc: `(codemode) ${tool.description}`,
+      inactive: true,
     })),
     ...inactiveTools.map((tool) => ({ name: tool.name, desc: `(inactive) ${tool.description}`, inactive: true })),
   ];
@@ -1094,7 +1130,7 @@ function buildToolsSection(
     tools,
     section: {
       id: "tools",
-      title: `Tools (${tools.length}/${allTools.length} active)`,
+      title: `Tools (${tools.length}/${allTools.length} declared)`,
       content: numerator.content,
       effectiveTokens,
       rawChars: numerator.chars,
