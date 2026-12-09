@@ -1,11 +1,5 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { randomBytes } from "node:crypto";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "@earendil-works/pi-coding-agent";
+import { boundToolOutput } from "../shared/bounded-output.ts";
 import type { ScrapeFormat } from "./client.ts";
-
-const OUTPUT_DIR = join(tmpdir(), "pi-firecrawl");
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
@@ -19,25 +13,17 @@ function valueText(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-async function writeArtifact(operation: string, value: unknown): Promise<string> {
-  await mkdir(OUTPUT_DIR, { recursive: true, mode: 0o700 });
-  const path = join(OUTPUT_DIR, `${operation}-${Date.now()}-${randomBytes(4).toString("hex")}.json`);
-  await writeFile(path, JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600, flag: "wx" });
-  return path;
-}
-
-// Room for the artifact footer, so the returned text stays within Pi's limits.
-const FOOTER_RESERVE_BYTES = 512;
-
 async function boundOutput(text: string, operation: string, raw: unknown, forceArtifact = false): Promise<string> {
-  const bounded = truncateHead(text, {
-    maxBytes: DEFAULT_MAX_BYTES - FOOTER_RESERVE_BYTES,
-    maxLines: DEFAULT_MAX_LINES - 2,
+  const { text: bounded } = await boundToolOutput({
+    dirName: "pi-firecrawl",
+    operation,
+    extension: "json",
+    text,
+    serializeFull: () => JSON.stringify(raw, null, 2),
+    forceArtifact,
+    artifactLabel: forceArtifact ? "Complete Firecrawl response" : "Complete response",
   });
-  if (!bounded.truncated && !forceArtifact) return text;
-  const path = await writeArtifact(operation, raw);
-  if (!bounded.truncated) return `${text}\n\n[Complete Firecrawl response saved to: ${path}]`;
-  return `${bounded.content}\n\n[Output truncated: ${bounded.outputLines} of ${bounded.totalLines} lines (${formatSize(bounded.outputBytes)} of ${formatSize(bounded.totalBytes)}). Complete response saved to: ${path}]`;
+  return bounded;
 }
 
 function searchHeader(payload: Record<string, unknown>): string[] {

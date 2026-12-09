@@ -274,6 +274,8 @@ export default function webpImages(pi: ExtensionAPI) {
   pi.on("tool_result", async (event, ctx) => {
     // Nested calls return to a script, not the conversation; the script's own result is converted.
     if (event.parentToolCallId) return undefined;
+    // Keep view_image region crops lossless so small text/detail zoomed for inspection is not degraded.
+    if (event.toolName === "view_image" && Array.isArray(event.input?.region)) return undefined;
     const images = event.content.filter((block): block is ImageContent => block.type === "image");
     if (images.length === 0) return undefined;
     // One read returns one image; its original file gives the cleanest encode.

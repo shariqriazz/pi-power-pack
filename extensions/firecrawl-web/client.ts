@@ -33,9 +33,6 @@ export type DeveloperSearchParams = {
   topic?: string;
   license?: string;
   min_stars?: number;
-  max_stars?: number;
-  archived?: boolean;
-  fork?: boolean;
   skills?: "only";
   passages?: number;
   timeout_seconds?: number;
@@ -172,11 +169,6 @@ export function buildDeveloperSearchBody(params: DeveloperSearchParams): Record<
     ...(typeof params.min_stars === "number" && params.min_stars >= 0
       ? { min_stars: Math.floor(params.min_stars) }
       : {}),
-    ...(typeof params.max_stars === "number" && params.max_stars >= 0
-      ? { max_stars: Math.floor(params.max_stars) }
-      : {}),
-    ...(typeof params.archived === "boolean" ? { archived: params.archived } : {}),
-    ...(typeof params.fork === "boolean" ? { fork: params.fork } : {}),
   };
 }
 

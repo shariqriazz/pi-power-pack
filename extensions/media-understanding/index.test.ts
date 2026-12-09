@@ -50,9 +50,11 @@ function harness(
   const prompts: string[] = [];
   const sentImages: Array<{ data: string; mimeType: string }> = [];
   const notices: string[] = [];
+  const recordedUsage: any[] = [];
   mediaUnderstanding({
     on: (name: string, handler: any) => hooks.set(name, handler),
     registerTool: (tool: any) => tools.set(tool.name, tool),
+    appendUsage: (record: any) => recordedUsage.push(record),
   } as never);
   const media = {
     ...VISION,
@@ -78,12 +80,23 @@ function harness(
           result: async () =>
             result.error
               ? { stopReason: "error", errorMessage: result.error, content: [] }
-              : { stopReason: "stop", content: [{ type: "text", text: result.text }] },
+              : {
+                  stopReason: "stop",
+                  content: [{ type: "text", text: result.text }],
+                  usage: {
+                    input: 100,
+                    output: 25,
+                    cacheRead: 0,
+                    cacheWrite: 0,
+                    totalTokens: 125,
+                    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                  },
+                },
         };
       },
     },
   };
-  return { hooks, tools, prompts, sentImages, notices, ctx };
+  return { hooks, tools, prompts, sentImages, notices, recordedUsage, ctx };
 }
 
 test(
@@ -239,7 +252,10 @@ test(
     globalThis.fetch = (async (url: string, init: any) => {
       request = { url, init };
       return new Response(
-        JSON.stringify({ output: [{ content: [{ type: "output_text", text: "A red square moves right." }] }] }),
+        JSON.stringify({
+          output: [{ content: [{ type: "output_text", text: "A red square moves right." }] }],
+          usage: { input_tokens: 500, output_tokens: 40, total_tokens: 540 },
+        }),
       );
     }) as typeof fetch;
     try {
@@ -251,6 +267,9 @@ test(
         app.ctx,
       );
       assert.equal(result.content[0].text, "A red square moves right.");
+      assert.equal(app.recordedUsage.length, 1);
+      assert.equal(app.recordedUsage[0].kind, "media-understanding");
+      assert.equal(app.recordedUsage[0].usage.totalTokens, 540);
       assert.equal(request!.url, "http://proxy.test/v1/responses");
       assert.equal(request!.init.headers.authorization, "Bearer secret-key");
       assert.equal(request!.init.headers["x-extra"], "1");

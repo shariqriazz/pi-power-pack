@@ -5,6 +5,7 @@ Runtime helpers used by more than one extension. This directory is not an extens
 ## Modules
 
 - `activity-dock.ts`: one bounded **Active work** widget that merges live rows from Task List, Background Terminals, and Subagents, ordered by urgency. Headless child sessions never touch it.
+- `bounded-output.ts`: head-truncates oversized tool output to Pi's byte and line limits and writes the full payload to a private temporary file (shared by Web Fetch and Firecrawl Web).
 - `child-session.ts`: trust-aware resource loading for child sessions, the tool denylist for children, and bounded child shutdown.
 - `context-utilization.ts`: context usage and capacity formatting.
 - `string-enum.ts`: string enum schemas typed for TypeBox's `Static`; pi-ai 1.8.0 builds its own on pi-schema, which `Type.Object` cannot infer.

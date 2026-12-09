@@ -102,11 +102,8 @@ export default function goalExtension(pi: ExtensionAPI) {
     }
     for (let index = 0; index < branch.length; index++) {
       const entry = branch[index];
-      if (
-        entry.type === "message" &&
-        entry.message.role === "assistant" &&
-        (snapshotIndex < 0 || index <= snapshotIndex)
-      ) {
+      const isUsageCarrier = (entry.type === "message" && entry.message.role === "assistant") || entry.type === "usage";
+      if (isUsageCarrier && (snapshotIndex < 0 || index <= snapshotIndex)) {
         accountedAssistantEntries.add(entry.id);
       }
     }
@@ -302,16 +299,32 @@ export default function goalExtension(pi: ExtensionAPI) {
     goal.updatedAt = nowSeconds();
   }
 
+  function usageTokens(usage?: AssistantMessage["usage"]): number {
+    if (!usage) return 0;
+    if (typeof usage.totalTokens === "number" && Number.isFinite(usage.totalTokens) && usage.totalTokens > 0) {
+      return Math.floor(usage.totalTokens);
+    }
+    return (
+      Math.max(0, usage.input ?? 0) +
+      Math.max(0, usage.output ?? 0) +
+      Math.max(0, usage.cacheRead ?? 0) +
+      Math.max(0, usage.cacheWrite ?? 0)
+    );
+  }
+
   function accountAssistantEntries(ctx: ExtensionContext) {
     let delta = 0;
     for (const entry of ctx.sessionManager.getBranch()) {
-      if (entry.type !== "message" || entry.message.role !== "assistant" || accountedAssistantEntries.has(entry.id))
-        continue;
+      const usage =
+        entry.type === "message" && entry.message.role === "assistant"
+          ? (entry.message as AssistantMessage).usage
+          : entry.type === "usage"
+            ? (entry as { usage?: AssistantMessage["usage"] }).usage
+            : undefined;
+      if (!usage || accountedAssistantEntries.has(entry.id)) continue;
       accountedAssistantEntries.add(entry.id);
       if (!goal || goal.status !== "active") continue;
-      const message = entry.message as AssistantMessage;
-      if (!message.usage) continue;
-      delta += Math.max(0, message.usage.input ?? 0) + Math.max(0, message.usage.output ?? 0);
+      delta += usageTokens(usage);
     }
     if (goal && goal.status === "active" && delta > 0) {
       goal.tokensUsed = Math.min(Number.MAX_SAFE_INTEGER, goal.tokensUsed + delta);
@@ -743,6 +756,8 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
 
   pi.on("agent_start", async (_event, ctx) => {
     lastCtx = ctx;
+    // Allow the next turn to schedule its own continuation even if the provider reports zero usage.
+    lastContextText = null;
     runMadeToolCall = false;
     runActive = true;
   });
@@ -789,7 +804,7 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
       .find((message: { role?: string }) => message?.role === "assistant") as
       { stopReason?: string; errorMessage?: string } | undefined;
     const runError = lastAssistant?.stopReason === "error" ? (lastAssistant.errorMessage ?? "") : "";
-    if (/abort|interrupt|cancel/i.test(runError)) {
+    if (lastAssistant?.stopReason === "aborted" || /abort|interrupt|cancel/i.test(runError)) {
       pauseAfterRun("interrupted", "run interrupted", ctx);
       return;
     }
@@ -839,7 +854,12 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
   pi.on("agent_before_settle", async (event, ctx) => {
     lastCtx = ctx;
     runActive = false;
-    if (!goal || goal.status !== "active" || event.outcome !== "error") return;
+    if (!goal || goal.status !== "active") return;
+    if (event.outcome === "aborted") {
+      pauseAfterRun("interrupted", "run interrupted", ctx);
+      return;
+    }
+    if (event.outcome !== "error") return;
     const lastAssistant = [...ctx.sessionManager.getBranch()]
       .reverse()
       .find((entry) => entry.type === "message" && entry.message.role === "assistant");

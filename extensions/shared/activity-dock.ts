@@ -104,10 +104,31 @@ function publish(ctx: ExtensionContext, sources: Map<string, ActivityItem[]>) {
   }));
 }
 
+function sameItems(previous: ActivityItem[] | undefined, next: ActivityItem[]): boolean {
+  if (!previous) return next.length === 0;
+  if (previous.length !== next.length) return false;
+  for (let index = 0; index < previous.length; index++) {
+    const a = previous[index]!;
+    const b = next[index]!;
+    if (
+      a.id !== b.id ||
+      a.label !== b.label ||
+      a.title !== b.title ||
+      a.detail !== b.detail ||
+      a.state !== b.state ||
+      a.priority !== b.priority
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Headless child sessions have no dock and must never touch another session's.
 export function setActivitySource(ctx: ExtensionContext, source: string, items: ActivityItem[]) {
   if (!ctx.hasUI) return;
   const sources = sourcesFor(ctx.ui);
+  if (sameItems(sources.get(source), items)) return;
   if (items.length)
     sources.set(
       source,

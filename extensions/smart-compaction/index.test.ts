@@ -1348,3 +1348,29 @@ describe("smart-compaction running work per session", () => {
     assert.deepEqual(getActiveBackgroundProcesses(child), []);
   });
 });
+
+describe("smart-compaction case-insensitive byte ceilings and summarizer budget", () => {
+  it("matches mixed-case provider/model patterns and bounds transcriptBudgetBytes by maxRequestBytes", async () => {
+    const { maxRequestBytesForModel } = await import("./config.ts");
+    const { transcriptBudgetBytes } = await import("./engine.ts");
+    const config = {
+      version: 1 as const,
+      enabled: true,
+      model: "inherit",
+      maxRequestBytes: 1_200_000,
+      maxRequestBytesByModel: { "openrouter/qwen/*": 1_500_000 },
+    };
+    assert.equal(maxRequestBytesForModel(config, "openrouter", "Qwen/Qwen3-Coder"), 1_500_000);
+    const budget = transcriptBudgetBytes(
+      {
+        provider: "openrouter",
+        id: "Qwen/Qwen3-Coder",
+        api: "openai-responses",
+        contextWindow: 1_000_000,
+        maxTokens: 32_768,
+      } as any,
+      config,
+    );
+    assert.ok(budget <= 1_000_000, `expected budget <= 1_000_000, got ${budget}`);
+  });
+});

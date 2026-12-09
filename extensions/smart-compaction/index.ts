@@ -388,8 +388,8 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
           return;
         }
         if (setting === "max-bytes") {
-          const parts = sub.split(/\s+/);
-          const pattern = parts.length > 2 ? parts.slice(2).join(" ").trim() : "";
+          const rawParts = args.trim().split(/\s+/);
+          const pattern = rawParts.length > 2 ? rawParts.slice(2).join(" ").trim() : "";
           if (pattern) {
             const rules = { ...(config.maxRequestBytesByModel ?? {}) };
             if (value === "off") {

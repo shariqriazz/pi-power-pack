@@ -168,6 +168,7 @@ export default function (pi: ExtensionAPI) {
   let ui: ExtensionUIContext | undefined;
   let activityContext: ExtensionContext | undefined;
   let unsubStatus: (() => void) | undefined;
+  let statusTimer: ReturnType<typeof setTimeout> | undefined;
   const archived = new Map<string, ArchivedSubagent>();
   const peerHistory: PeerMessage[] = [];
   const pendingQuestions = new Map<
@@ -309,7 +310,7 @@ export default function (pi: ExtensionAPI) {
         });
         for (const message of peerHistory) manager.view.recordPeerMessage(message);
         unsubStatus?.();
-        unsubStatus = manager.view.subscribe(() => updateStatus(manager));
+        unsubStatus = manager.view.subscribe(() => scheduleStatusUpdate(manager));
         updateStatus(manager);
         loadedManager = manager;
         return manager;
@@ -419,12 +420,19 @@ export default function (pi: ExtensionAPI) {
     if (options.resumeFrom && (!resumeSessionFile || !fs.existsSync(resumeSessionFile))) {
       throw new Error(`Unknown or unavailable resumable subagent "${options.resumeFrom}".`);
     }
-    // An archived child resumes with its stored policy unless explicitly overridden.
+    // An archived child resumes with its stored policy and model unless explicitly overridden.
+    const archivedModel = (() => {
+      const stored = archivedSource?.model;
+      if (!stored) return undefined;
+      const slash = stored.indexOf("/");
+      if (slash <= 0) return undefined;
+      return ctx.modelRegistry.find(stored.slice(0, slash), stored.slice(slash + 1)) ? stored : undefined;
+    })();
     const profile = resolveProfile(config, {
       agentType: options.agentType ?? archivedSource?.agentType,
       persona: options.persona ?? archivedSource?.persona,
       capability: options.readonly ? "read-only" : (options.capability ?? archivedSource?.capability),
-      model: options.model,
+      model: options.model ?? archivedModel,
       thinking: options.thinking,
       isolation: options.isolation ?? (archivedSource ? (archivedSource.worktree ? "worktree" : "none") : undefined),
     });
@@ -520,6 +528,15 @@ export default function (pi: ExtensionAPI) {
       await prepared.cleanup();
       throw error;
     }
+  };
+
+  const scheduleStatusUpdate = (manager: SubagentManagerShape) => {
+    if (statusTimer) return;
+    statusTimer = setTimeout(() => {
+      statusTimer = undefined;
+      updateStatus(manager);
+    }, 150);
+    statusTimer.unref?.();
   };
 
   const updateStatus = (manager: SubagentManagerShape) => {
@@ -623,6 +640,8 @@ export default function (pi: ExtensionAPI) {
       pending.reject(new Error("Parent Pi session shut down before replying."));
     }
     pendingQuestions.clear();
+    if (statusTimer) clearTimeout(statusTimer);
+    statusTimer = undefined;
     unsubStatus?.();
     unsubStatus = undefined;
     ui?.setStatus("subagents", undefined);

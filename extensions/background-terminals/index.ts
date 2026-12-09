@@ -44,6 +44,7 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
   let ui: ExtensionUIContext | undefined;
   let activityContext: ExtensionContext | undefined;
   let unsubscribe: (() => void) | undefined;
+  let statusTimer: ReturnType<typeof setTimeout> | undefined;
   let lastStatus = "";
   const pendingResults = new Map<string, TerminalSnapshot>();
   const modelOwned = new Set<string>();
@@ -93,7 +94,7 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
       pendingResults.set(snapshot.id, snapshot);
       if (!starting.has(snapshot.id)) flushResult(snapshot.id);
     };
-    unsubscribe = manager.view.subscribe(updateStatus);
+    unsubscribe = manager.view.subscribe(scheduleStatusUpdate);
     updateStatus();
     return manager;
   };
@@ -103,6 +104,15 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
     pendingResults.delete(id);
     deliverSettlement.withdraw(resultKey(id));
   };
+
+  function scheduleStatusUpdate(): void {
+    if (statusTimer) return;
+    statusTimer = setTimeout(() => {
+      statusTimer = undefined;
+      updateStatus();
+    }, 150);
+    statusTimer.unref?.();
+  }
 
   function updateStatus(): void {
     if (!ui || !manager) return;
@@ -116,7 +126,10 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
         terminals
           .filter((terminal) => terminal.status === "running")
           .map((terminal) => {
-            const latest = sanitizeTerminalText(terminal.output.text).split(/\r?\n/).filter(Boolean).at(-1);
+            const latest = sanitizeTerminalText(manager!.tail(terminal.id, 4_096))
+              .split(/\r?\n/)
+              .filter(Boolean)
+              .at(-1);
             return {
               id: terminal.id,
               label: "Terminal",
@@ -175,6 +188,8 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
     modelOwned.clear();
     starting.clear();
     for (const id of [...holds.keys()]) releaseHold(id);
+    if (statusTimer) clearTimeout(statusTimer);
+    statusTimer = undefined;
     unsubscribe?.();
     unsubscribe = undefined;
     ui?.setStatus(STATUS_KEY, undefined);

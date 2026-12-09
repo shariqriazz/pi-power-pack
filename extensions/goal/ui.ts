@@ -171,7 +171,13 @@ export class GoalDashboard implements Component {
       }
       return;
     }
-    if (data === "r" && goal && goal.status !== "active" && goal.status !== "complete") {
+    if (
+      data === "r" &&
+      goal &&
+      goal.status !== "complete" &&
+      goal.status !== "budget_limited" &&
+      (goal.status !== "active" || goal.continuationSuppressed !== null)
+    ) {
       this.close("resume");
     }
   }
@@ -287,7 +293,14 @@ export class GoalDashboard implements Component {
       lines.push(`  ${theme.fg("warning", `blocked gate ${goal.blockedTurnStreak}/3 turns`)}`);
     }
 
-    const toggle = goal.status === "active" ? "p pause" : goal.status === "complete" ? "" : "r resume";
+    const toggle =
+      goal.status === "active"
+        ? goal.continuationSuppressed
+          ? "r resume · p pause"
+          : "p pause"
+        : goal.status === "complete" || goal.status === "budget_limited"
+          ? ""
+          : "r resume";
     const hints = [
       `${configuredKeys(this.keybindings, "tui.select.up")}/${configuredKeys(this.keybindings, "tui.select.down")}/jk select`,
       toggle,

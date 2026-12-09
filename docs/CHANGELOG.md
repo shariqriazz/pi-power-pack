@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.11.5] - 2026-12-09
+
+- Settlement holds release on session switches/forks, abort signals, and a bounded deadline instead of wedging Pi when a held background terminal stays open.
+- Goals pause reliably when aborted with Escape (`stopReason: "aborted"`), count cached tokens and Pi 1.8.0 `usage` entries toward token budgets, continue cleanly after zero-usage tool turns, and let `r` resume suppressed goals from `/goal`.
+- Background Terminals and Subagents throttle dock/dashboard updates, skip identical dock redraws, and read O(tail) output slices instead of scanning the full 2 MiB buffer on every PTY chunk.
+- Process-runtime subagents guard `child.stdin` against `EPIPE` crashes, propagate `PI_CODING_AGENT_DIR`, scan JSONL linearly, and wrap bridge replies in JSON so answers starting with `"error:"` are preserved. Resuming an archived subagent preserves its model, and worktree merges/cherry-picks keep the user's configured Git identity.
+- Web Fetch truncates oversized responses to Pi's limits with a private temp artifact file (sharing `bounded-output.ts` with Firecrawl Web) and blocks SIIT, local NAT64, discard, and private 6to4 IPv6 ranges.
+- Smart Compaction preserves case in `/smart-compaction max-bytes` patterns, matches per-model rules case-insensitively, bounds summarizer transcript/structured budgets by `maxRequestBytes`, and keeps the selected model visible while scrolling `/compaction-model`.
+- Media Understanding records helper-model usage through `pi.appendUsage()`, bounds image file reads by `maxFileMB`, and removes a dead input listener; WebP Images leaves `view_image` region crops lossless.
+- Context Usage extends the Claude 4.7+ heuristic to Claude 5.x models; Performance Status resets state on `session_start`; Subagent transcript rendering reuses `sanitizeTerminalText`.
+
+## [0.11.4] - 2026-12-08
+
+- Smart Compaction adds `maxRequestBytesByModel` to scope the request byte ceiling per provider or model pattern.
+
 ## [0.11.3] - 2026-12-03
 
 - Subagent runs record their token usage in the parent session through Pi 1.8.0's `pi.appendUsage()`, so the footer cost and session stats count children. Each run reports only its own usage, summed per model.

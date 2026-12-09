@@ -47,18 +47,21 @@ export function compactionThresholdTokens(config: SmartCompactionConfig, context
 }
 
 function byteCeilingRuleMatchesModel(pattern: string, providerId: string, modelId: string): boolean {
-  const slash = pattern.indexOf("/");
-  if (slash < 0) return pattern === providerId;
-  if (pattern.slice(0, slash) !== providerId) return false;
-  const modelPattern = pattern.slice(slash + 1);
-  if (!modelPattern.includes("*")) return modelPattern === modelId;
+  const normalizedPattern = pattern.toLowerCase();
+  const normalizedProvider = providerId.toLowerCase();
+  const normalizedModel = modelId.toLowerCase();
+  const slash = normalizedPattern.indexOf("/");
+  if (slash < 0) return normalizedPattern === normalizedProvider;
+  if (normalizedPattern.slice(0, slash) !== normalizedProvider) return false;
+  const modelPattern = normalizedPattern.slice(slash + 1);
+  if (!modelPattern.includes("*")) return modelPattern === normalizedModel;
   const regex = new RegExp(
     `^${modelPattern
       .split("*")
       .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
       .join("[\\s\\S]*")}$`,
   );
-  return regex.test(modelId);
+  return regex.test(normalizedModel);
 }
 
 /**
@@ -76,20 +79,23 @@ export function maxRequestBytesForModel(
   const fallback =
     typeof config.maxRequestBytes === "number" && config.maxRequestBytes > 0 ? config.maxRequestBytes : undefined;
   if (!rules || !providerId || !modelId) return fallback;
-  const exactKey = `${providerId}/${modelId}`;
+  const normalizedProvider = providerId.toLowerCase();
+  const exactKey = `${normalizedProvider}/${modelId.toLowerCase()}`;
   const globKeys: string[] = [];
   let providerKey: string | undefined;
   for (const key of Object.keys(rules)) {
-    if (key === exactKey) {
+    const normalizedKey = key.toLowerCase();
+    if (normalizedKey === exactKey) {
       const value = rules[key];
       return typeof value === "number" && value > 0 ? Math.floor(value) : undefined;
     }
-    if (!key.includes("/")) {
-      if (key === providerId) providerKey = key;
+    if (!normalizedKey.includes("/")) {
+      if (normalizedKey === normalizedProvider) providerKey = key;
       continue;
     }
-    if (key.slice(0, key.indexOf("/")) !== providerId) continue;
-    const modelPattern = key.slice(key.indexOf("/") + 1);
+    const slash = normalizedKey.indexOf("/");
+    if (normalizedKey.slice(0, slash) !== normalizedProvider) continue;
+    const modelPattern = normalizedKey.slice(slash + 1);
     if (!modelPattern.includes("*")) continue;
     if (byteCeilingRuleMatchesModel(key, providerId, modelId)) globKeys.push(key);
   }

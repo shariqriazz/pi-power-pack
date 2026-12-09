@@ -148,6 +148,17 @@ test(
       /^\[Image: original 1200x800, displayed at 500x333\./,
       "the resize note follows its image",
     );
+    // view_image region zoom crops stay lossless PNG instead of being re-encoded as lossy WebP.
+    const zoomed = await app.hooks.get("tool_result")!(
+      {
+        toolName: "view_image",
+        toolCallId: "3b",
+        input: { path: "shot.png", region: [0, 0, 200, 200] },
+        content: [attached],
+      },
+      app.ctx,
+    );
+    assert.equal(zoomed, undefined);
     // Providers reject SVG and Pi cannot convert it, so it becomes WebP even though the SVG is smaller.
     const svg = Buffer.from(
       '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="red"/></svg>',

@@ -30,3 +30,14 @@ test("spills every chunk before in-memory eviction", () => {
   assert.equal(spilled, "abcdef");
   assert.equal(buffer.view().text, "def");
 });
+
+test("tailText returns a bounded UTF-8-safe tail without needing full output", () => {
+  const buffer = new OutputBuffer(1024);
+  buffer.push("line-1\n");
+  buffer.push("line-2-ééé\n");
+  buffer.push("final-line\n");
+  const tail = buffer.tailText(14);
+  assert.ok(Buffer.byteLength(tail, "utf8") <= 14);
+  assert.equal(tail.includes("\uFFFD"), false);
+  assert.match(tail, /final-line\n$/);
+});

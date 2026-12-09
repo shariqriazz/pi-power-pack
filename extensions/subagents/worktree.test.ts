@@ -119,8 +119,8 @@ test("commit-aware cherry-pick is preflighted and preserves the child commit", a
     assert.equal(result.changed, true);
     assert.equal(result.commits.length, 1);
     assert.equal(readFileSync(join(repo, "file.txt"), "utf8"), "cherry\n");
-    const log = await exec("git", ["-C", repo, "log", "-1", "--pretty=%s"]);
-    assert.match(log.stdout, /Apply cherry-test subagent changes/);
+    const log = await exec("git", ["-C", repo, "log", "-1", "--pretty=%s|%an|%ae"]);
+    assert.match(log.stdout, /Apply cherry-test subagent changes\|Pi Test\|test@example\.invalid/);
   } finally {
     if (worktree) await discardAgentWorktree(exec, worktree);
     rmSync(repo, { recursive: true, force: true });

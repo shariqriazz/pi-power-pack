@@ -114,3 +114,16 @@ test("buildModelPickerItems never falls back to unconfigured models", () => {
     ["inherit"],
   );
 });
+
+test("model picker keeps the selected item visible when scrolled mid-list", () => {
+  const many: ModelPickerItem[] = Array.from({ length: 40 }, (_, index) => ({
+    provider: "p",
+    id: `model-${String(index).padStart(2, "0")}`,
+    isCurrent: index === 20,
+  }));
+  const h = harness(many, "p/model-20");
+  const output = h.component.render(80).join("\n");
+  assert.match(output, /model-20/);
+  assert.match(output, /↑ \d+ more/);
+  assert.match(output, /↓ \d+ more/);
+});

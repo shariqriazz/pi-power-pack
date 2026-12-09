@@ -639,7 +639,7 @@ const BUILT_IN_HEURISTIC_RULES: BuiltInHeuristicRule[] = [
     label: "Claude 4.7+ heuristic",
     providerIncludes: ["anthropic"],
     apiEquals: ["anthropic-messages"],
-    modelRegex: /claude.*4[-.]?[78]|4[-.]?[78].*claude/,
+    modelRegex: /claude.*(?:4[-.]?[789]|[5-9](?:[-.]\d+)?)|(?:4[-.]?[789]|[5-9](?:[-.]\d+)?).*claude/,
     textDenominator: 2.6,
     sessionDenominator: 2.6,
     toolDenominator: 2.6,

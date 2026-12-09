@@ -47,6 +47,7 @@ interface Entry {
 export interface TerminalManagerView {
   list(): ReadonlyArray<TerminalSnapshot>;
   get(id: string): TerminalSnapshot | undefined;
+  tail?(id: string, maxBytes: number): string;
   subscribe(listener: () => void): () => void;
   subscribeTo(id: string, listener: () => void): () => void;
   requestKill(id: string): void;
@@ -106,6 +107,7 @@ export class TerminalManager {
     this.view = {
       list: () => this.list(),
       get: (id) => this.get(id),
+      tail: (id, maxBytes) => this.tail(id, maxBytes),
       subscribe: (listener) => this.subscribe(listener),
       subscribeTo: (id, listener) => this.subscribeTo(id, listener),
       requestKill: (id) => {
@@ -140,6 +142,10 @@ export class TerminalManager {
 
   get(id: string): TerminalSnapshot | undefined {
     return this.entries.get(id)?.snapshot;
+  }
+
+  tail(id: string, maxBytes: number): string {
+    return this.entries.get(id)?.output.tailText(maxBytes) ?? "";
   }
 
   private notify(id?: string): void {

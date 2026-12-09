@@ -91,3 +91,33 @@ test("shutdown drops pending output instead of waking a replaced session", () =>
   app.emit("agent_settled", {});
   assert.deepEqual(app.sent, []);
 });
+
+test("session switch, abort signal, and hold ceiling release agent_before_settle holds", async () => {
+  const app = harness();
+  const deliver = settlementDelivery(app.pi);
+  start(app);
+  app.emit("agent_start", {});
+  const never = new Promise<void>(() => {});
+
+  // 1) session_before_switch clears active holds immediately.
+  deliver.hold("h1", never);
+  const beforeSettle = app.hooks.get("agent_before_settle")![0]!;
+  const pendingSwitch = beforeSettle({ outcome: "completed", entries: [] }, { hasPendingMessages: () => false });
+  app.emit("session_before_switch", { reason: "new" });
+  assert.equal(await pendingSwitch, undefined);
+
+  // 2) An abort signal on agent_before_settle exits immediately.
+  const controller = new AbortController();
+  deliver.hold("h2", never);
+  const pendingAbort = beforeSettle(
+    { outcome: "completed", entries: [], signal: controller.signal },
+    { hasPendingMessages: () => false },
+  );
+  controller.abort();
+  assert.equal(await pendingAbort, undefined);
+
+  // 3) maxHoldMs bounds an unresolved hold.
+  deliver.hold("h3", never, 20);
+  const pendingTimeout = beforeSettle({ outcome: "completed", entries: [] }, { hasPendingMessages: () => false });
+  assert.equal(await pendingTimeout, undefined);
+});

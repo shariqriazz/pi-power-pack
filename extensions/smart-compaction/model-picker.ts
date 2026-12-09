@@ -153,14 +153,23 @@ export class ModelPickerComponent {
     const placeholder = searchVal ? "" : this.theme.fg("dim", "type to filter models…");
     const inputContent = `${prompt}${searchVal}${placeholder}`;
 
-    // Compute scroll window for items
+    // Compute scroll window for items, reserving dedicated rows for overflow indicators so selected rows stay visible.
     const listHeight = Math.max(4, bodyHeight - 2); // 2 rows for search bar and separator
     const total = this.filteredItems.length;
     let start = 0;
+    let itemSlots = listHeight;
     if (total > listHeight) {
-      start = Math.min(Math.max(0, this.selected - Math.floor(listHeight / 2)), total - listHeight);
+      // Reserve up to 2 rows for ↑/↓ indicators when scrolled mid-list.
+      itemSlots = Math.max(1, listHeight - 2);
+      start = Math.min(Math.max(0, this.selected - Math.floor(itemSlots / 2)), Math.max(0, total - itemSlots));
+      if (start === 0) itemSlots = Math.max(1, listHeight - 1);
+      else if (start + itemSlots >= total) {
+        itemSlots = Math.max(1, listHeight - 1);
+        start = Math.max(0, total - itemSlots);
+      }
     }
-    const visible = this.filteredItems.slice(start, start + listHeight);
+    const visible = this.filteredItems.slice(start, start + itemSlots);
+    const below = Math.max(0, total - start - visible.length);
 
     const bodyLines: string[] = [
       ` ${padLine(inputContent, innerWidth - 2)}`,
@@ -170,6 +179,7 @@ export class ModelPickerComponent {
     if (!visible.length) {
       bodyLines.push(` ${this.theme.fg("muted", "No models match your search.")}`);
     } else {
+      if (start > 0) bodyLines.push(` ${this.theme.fg("dim", `↑ ${start} more`)}`);
       for (const [offset, item] of visible.entries()) {
         const index = start + offset;
         const isSel = index === this.selected;
@@ -195,15 +205,7 @@ export class ModelPickerComponent {
         const row = joinSides(rowLeft, metaText ? `${metaText} ` : " ", innerWidth);
         bodyLines.push(isSel ? this.theme.bg("selectedBg", row) : row);
       }
-    }
-
-    // Add scroll indicators if list overflows
-    if (start > 0 && bodyLines.length > 2) {
-      bodyLines[2] = ` ${this.theme.fg("dim", `↑ ${start} more`)}`;
-    }
-    const below = total - start - visible.length;
-    if (below > 0 && bodyLines.length > 2) {
-      bodyLines[bodyLines.length - 1] = ` ${this.theme.fg("dim", `↓ ${below} more`)}`;
+      if (below > 0) bodyLines.push(` ${this.theme.fg("dim", `↓ ${below} more`)}`);
     }
 
     // Top status line and framing

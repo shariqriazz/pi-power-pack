@@ -31,7 +31,18 @@ const excluded = new Set<string>(CHILD_EXCLUDED_TOOL_NAMES);
 async function request(ctx: ExtensionContext, body: BridgeRequest, signal?: AbortSignal): Promise<string> {
   const reply = await ctx.ui.input(`${BRIDGE_MARK}${JSON.stringify(body)}`, "", { signal });
   if (reply === undefined) throw new Error("The parent session did not answer.");
-  if (reply.startsWith("error:")) throw new Error(reply.slice("error:".length).trim());
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(reply);
+  } catch {
+    if (reply.startsWith("error:")) throw new Error(reply.slice("error:".length).trim());
+    return reply;
+  }
+  if (parsed && typeof parsed === "object" && "ok" in parsed) {
+    const envelope = parsed as { ok: boolean; value?: string; error?: string };
+    if (!envelope.ok) throw new Error(envelope.error ?? "Parent bridge request failed.");
+    return envelope.value ?? "";
+  }
   return reply;
 }
 

@@ -66,6 +66,10 @@ test("local, private, and metadata destinations are blocked by default", async (
     "::ffff:7f00:1",
     "64:ff9b::7f00:1",
     "64:ff9b::a00:1",
+    "64:ff9b:1::7f00:1",
+    "::ffff:0:7f00:1",
+    "100::1",
+    "2002:7f00:1::",
     "0.0.0.0",
   ]) {
     assert.equal(isBlockedAddress(address), true, address);
@@ -161,6 +165,30 @@ test("size limits stop transfers, and errors, timeouts, and cancellation surface
       const pending = tool.execute("cancel", { url: `${base}/hang` }, controller.signal);
       setTimeout(() => controller.abort(new Error("cancelled by test")), 20);
       await assert.rejects(pending, /cancelled by test/);
+    },
+  );
+});
+
+test("large responses are head-truncated for model context and saved to a private temp file", async () => {
+  const { readFileSync, rmSync } = await import("node:fs");
+  const big = Array.from({ length: 3_000 }, (_, index) => `line ${index} ${"z".repeat(40)}`).join("\n");
+  await withServer(
+    (_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(big);
+    },
+    async (base) => {
+      const result = await registeredTool().execute("big", { url: `${base}/big` });
+      const text: string = result.content[0].text;
+      assert.ok(Buffer.byteLength(text, "utf8") <= 50 * 1024, `${Buffer.byteLength(text, "utf8")} bytes`);
+      assert.match(text, /Output truncated:.*Complete response saved to:/);
+      assert.equal(result.details.truncated, true);
+      assert.equal(typeof result.details.artifactPath, "string");
+      try {
+        assert.equal(readFileSync(result.details.artifactPath, "utf8"), big);
+      } finally {
+        rmSync(result.details.artifactPath, { force: true });
+      }
     },
   );
 });

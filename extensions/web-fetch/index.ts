@@ -7,6 +7,7 @@ import type { Readable } from "node:stream";
 import zlib from "node:zlib";
 import { NodeHtmlMarkdown } from "node-html-markdown";
 import { parse as parseHtml } from "node-html-parser";
+import { boundToolOutput } from "../shared/bounded-output.ts";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 120_000;
@@ -87,6 +88,9 @@ for (const [network, prefix] of [
 for (const [network, prefix] of [
   ["::", 128],
   ["::1", 128],
+  ["100::", 64],
+  ["::ffff:0:0:0", 96],
+  ["64:ff9b:1::", 48],
   ["fc00::", 7],
   ["fe80::", 10],
   ["ff00::", 8],
@@ -98,7 +102,7 @@ export function isBlockedAddress(address: string): boolean {
   const family = net.isIP(address);
   if (family === 4) return BLOCKED.check(address, "ipv4");
   if (family !== 6) return true;
-  // IPv4-mapped and NAT64 addresses reach the embedded IPv4 destination.
+  // IPv4-mapped, NAT64, and 6to4 addresses reach an embedded IPv4 destination.
   const embedded = /^(?:::ffff:|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/i.exec(address)?.[1];
   if (embedded) return BLOCKED.check(embedded, "ipv4");
   const mappedHex = /^(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(address);
@@ -106,6 +110,12 @@ export function isBlockedAddress(address: string): boolean {
     const high = Number.parseInt(mappedHex[1]!, 16);
     const low = Number.parseInt(mappedHex[2]!, 16);
     return BLOCKED.check(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`, "ipv4");
+  }
+  const sixToFour = /^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/i.exec(address);
+  if (sixToFour) {
+    const high = Number.parseInt(sixToFour[1]!, 16);
+    const low = Number.parseInt(sixToFour[2]!, 16);
+    if (BLOCKED.check(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`, "ipv4")) return true;
   }
   return BLOCKED.check(address, "ipv6");
 }
@@ -489,8 +499,18 @@ export default function webFetchExtension(pi: ExtensionAPI) {
       ]
         .filter(Boolean)
         .join("\n");
+      const full = `${header}\n\n${result.text}`;
+      const extension = result.format === "html" ? "html" : result.format === "markdown" ? "md" : "txt";
+      const bounded = await boundToolOutput({
+        dirName: "pi-web-fetch",
+        operation: "web-fetch",
+        extension,
+        text: full,
+        serializeFull: () => result.text,
+        artifactLabel: "Complete response",
+      });
       return {
-        content: [{ type: "text", text: `${header}\n\n${result.text}` }],
+        content: [{ type: "text", text: bounded.text }],
         details: {
           url: result.url,
           finalUrl: result.finalUrl,
@@ -498,7 +518,8 @@ export default function webFetchExtension(pi: ExtensionAPI) {
           contentType: result.contentType,
           format: result.format,
           bytes: result.bytes,
-          truncated: result.truncated,
+          truncated: result.truncated || Boolean(bounded.artifactPath),
+          ...(bounded.artifactPath ? { artifactPath: bounded.artifactPath } : {}),
         },
       };
     },

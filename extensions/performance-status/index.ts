@@ -182,6 +182,16 @@ export default function performanceStatus(pi: ExtensionAPI) {
   });
 
   pi.on("session_start", (_event, ctx) => {
+    if (renderTimer) clearTimeout(renderTimer);
+    renderTimer = undefined;
+    cancelDoneTimer();
+    metrics.requestStartedAt = undefined;
+    metrics.firstTokenAt = undefined;
+    metrics.completedAt = undefined;
+    metrics.streamedChars = 0;
+    metrics.exactOutputTokens = undefined;
+    metrics.runningTools.clear();
+    metrics.phase = "idle";
     if (ctx.hasUI) ctx.ui.setStatus(STATUS_ID, undefined);
   });
 

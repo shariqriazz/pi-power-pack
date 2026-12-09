@@ -112,21 +112,24 @@ export function applyAgentWorktree(exec: Exec, info: WorktreeInfo) {
   return applyAgentWorktreeTo(exec, info, info.repoRoot);
 }
 
+/** Supply fallback Git identity flags only when the repository/global config lacks one. */
+async function fallbackIdentityArgs(exec: Exec, cwd: string): Promise<string[]> {
+  const [name, email] = await Promise.all([
+    exec("git", ["-C", cwd, "config", "--get", "user.name"]),
+    exec("git", ["-C", cwd, "config", "--get", "user.email"]),
+  ]);
+  const args: string[] = [];
+  if (name.code !== 0 || !name.stdout.trim()) args.push("-c", "user.name=Pi Subagent");
+  if (email.code !== 0 || !email.stdout.trim()) args.push("-c", "user.email=pi-subagent@localhost");
+  return args;
+}
+
 async function commitDirtyWorktree(exec: Exec, info: WorktreeInfo, label: string) {
   const status = await checked(exec, "git", ["-C", info.path, "status", "--porcelain"]);
   if (!status) return;
   await checked(exec, "git", ["-C", info.path, "add", "-A", "--", "."]);
-  await checked(exec, "git", [
-    "-C",
-    info.path,
-    "-c",
-    "user.name=Pi Subagent",
-    "-c",
-    "user.email=pi-subagent@localhost",
-    "commit",
-    "-m",
-    `Apply ${label} subagent changes`,
-  ]);
+  const identity = await fallbackIdentityArgs(exec, info.path);
+  await checked(exec, "git", ["-C", info.path, ...identity, "commit", "-m", `Apply ${label} subagent changes`]);
 }
 
 async function ensureCleanSource(exec: Exec, info: WorktreeInfo) {
@@ -159,19 +162,12 @@ export async function integrateAgentWorktree(
     return { action, changed: false, files: inspected.files, commits: [] as string[] };
   }
 
+  const identity = await fallbackIdentityArgs(exec, info.repoRoot);
   const preflightPath = path.join(getAgentDir(), "subagent-worktrees", `.preflight-${randomUUID()}`);
   fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
   await checked(exec, "git", ["-C", info.repoRoot, "worktree", "add", "--detach", preflightPath, "HEAD"]);
   try {
-    const preflight = await exec("git", [
-      "-C",
-      preflightPath,
-      "-c",
-      "user.name=Pi Subagent",
-      "-c",
-      "user.email=pi-subagent@localhost",
-      ...args,
-    ]);
+    const preflight = await exec("git", ["-C", preflightPath, ...identity, ...args]);
     if (preflight.code !== 0) {
       throw new Error(
         `Preflight found ${action} conflicts; the source repository was not changed. ${(preflight.stderr || preflight.stdout).trim()}`,
@@ -181,15 +177,7 @@ export async function integrateAgentWorktree(
     await exec("git", ["-C", info.repoRoot, "worktree", "remove", "--force", preflightPath]);
   }
 
-  const applied = await exec("git", [
-    "-C",
-    info.repoRoot,
-    "-c",
-    "user.name=Pi Subagent",
-    "-c",
-    "user.email=pi-subagent@localhost",
-    ...args,
-  ]);
+  const applied = await exec("git", ["-C", info.repoRoot, ...identity, ...args]);
   if (applied.code !== 0) {
     await exec("git", ["-C", info.repoRoot, action === "merge" ? "merge" : "cherry-pick", "--abort"]);
     throw commandError(`git ${action}`, applied);

@@ -8,22 +8,29 @@ interface DeliverSettlement {
   withdraw(key: string): void;
   /**
    * Keep the run from settling until `done` resolves, so the work's result reaches the model in the
-   * same run. A new user message cancels every hold.
+   * same run. A new user message, session switch, abort signal, or maxHoldMs ceiling cancels every hold.
    */
-  hold(key: string, done: Promise<void>): void;
+  hold(key: string, done: Promise<void>, maxHoldMs?: number): void;
 }
 
 type SessionKey = object;
+
+interface HoldEntry {
+  done: Promise<void>;
+  deadline: number;
+}
 
 interface Coordinator {
   parentActive: boolean;
   shuttingDown: boolean;
   pending: Array<{ message: SettlementMessage; key?: string }>;
-  holds: Map<string, Promise<void>>;
+  holds: Map<string, HoldEntry>;
   flush(): void;
 }
 
 const HOLD_POLL_MS = 250;
+// Finite ceiling so a misclassified server/watcher or stuck job can never wedge a session forever.
+const DEFAULT_MAX_HOLD_MS = 30 * 60 * 1_000;
 
 // Pi loads every extension entrypoint through its own module instance, so the
 // per-session coordinators live on a process-wide registry. Otherwise each
@@ -81,17 +88,47 @@ export function settlementDelivery(pi: ExtensionAPI): DeliverSettlement {
   });
   // Paseo and other hosts treat agent_settled as "done", so held results must start their turn
   // before it: from agent_before_settle, inside the same run.
+  // Release holds before session replacement (/new, /resume, /fork) so Pi's abort() never deadlocks waiting on a hold.
+  const clearHolds = () => {
+    coordinator?.holds.clear();
+  };
+  pi.on("session_before_switch", clearHolds);
+  pi.on("session_before_fork", clearHolds);
+
   pi.on("agent_before_settle", async (event, ctx) => {
     const active = coordinator;
     if (!active || active.shuttingDown || event.outcome === "aborted") return;
+    const signal = (event as { signal?: AbortSignal }).signal;
     while (active.holds.size > 0 && !active.shuttingDown) {
-      if (ctx.hasPendingMessages()) {
+      const now = Date.now();
+      for (const [key, entry] of active.holds) {
+        if (now >= entry.deadline) active.holds.delete(key);
+      }
+      if (active.holds.size === 0) break;
+      if (ctx.hasPendingMessages() || signal?.aborted) {
         active.holds.clear();
         break;
       }
-      await Promise.race([...active.holds.values(), new Promise((resolve) => setTimeout(resolve, HOLD_POLL_MS))]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      try {
+        await Promise.race([
+          ...[...active.holds.values()].map((entry) => entry.done),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, HOLD_POLL_MS);
+            timer.unref?.();
+            if (signal) {
+              onAbort = () => resolve();
+              signal.addEventListener("abort", onAbort, { once: true });
+            }
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      }
     }
-    if (active.shuttingDown || active.pending.length === 0) return;
+    if (active.shuttingDown || signal?.aborted || active.pending.length === 0) return;
     const batch = active.pending.splice(0);
     return {
       entries: [
@@ -138,12 +175,16 @@ export function settlementDelivery(pi: ExtensionAPI): DeliverSettlement {
     if (!coordinator) return;
     coordinator.pending = coordinator.pending.filter((entry) => entry.key !== key);
   };
-  deliver.hold = (key, done) => {
+  deliver.hold = (key, done, maxHoldMs = DEFAULT_MAX_HOLD_MS) => {
     const active = coordinator;
     if (!active || active.shuttingDown) return;
-    active.holds.set(key, done);
+    const entry: HoldEntry = {
+      done,
+      deadline: Date.now() + Math.max(0, Number.isFinite(maxHoldMs) ? maxHoldMs : DEFAULT_MAX_HOLD_MS),
+    };
+    active.holds.set(key, entry);
     void done.finally(() => {
-      if (active.holds.get(key) === done) active.holds.delete(key);
+      if (active.holds.get(key) === entry) active.holds.delete(key);
     });
   };
   return deliver;

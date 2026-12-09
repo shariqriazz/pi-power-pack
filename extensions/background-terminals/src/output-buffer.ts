@@ -95,6 +95,29 @@ export class OutputBuffer {
     return { text, cursor: this._totalBytes, omittedBytes };
   }
 
+  /** Return at most the last maxBytes of retained output without joining the full buffer. */
+  tailText(maxBytes: number): string {
+    if (maxBytes <= 0 || this.chunks.length === 0) return "";
+    let collected = 0;
+    const tail: string[] = [];
+    for (let index = this.chunks.length - 1; index >= 0 && collected < maxBytes; index--) {
+      const chunk = this.chunks[index]!;
+      const chunkBytes = chunk.end - chunk.start;
+      if (collected + chunkBytes <= maxBytes) {
+        tail.push(chunk.text);
+        collected += chunkBytes;
+      } else {
+        const remaining = maxBytes - collected;
+        const raw = Buffer.from(chunk.text, "utf8");
+        let start = Math.max(0, raw.length - remaining);
+        while (start < raw.length && (raw[start]! & 0xc0) === 0x80) start++;
+        tail.push(raw.subarray(start).toString("utf8"));
+        collected = maxBytes;
+      }
+    }
+    return tail.reverse().join("");
+  }
+
   view(): TerminalOutputView {
     if (!this.cacheValid) {
       this.cachedText = this.chunks.map((chunk) => chunk.text).join("");

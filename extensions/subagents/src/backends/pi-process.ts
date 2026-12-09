@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { Cause, Scope } from "effect";
 import { Effect, Queue, Stream } from "effect";
 import type { SubagentSession } from "../backend.ts";
@@ -120,6 +120,8 @@ export const makeProcessSession = (task: SpawnTask): Effect.Effect<SubagentSessi
       cwd: task.cwd,
       env: {
         ...process.env,
+        // Propagate --agent-dir when Pi was started without PI_CODING_AGENT_DIR in the environment.
+        PI_CODING_AGENT_DIR: getAgentDir(),
         [CHILD_ENV]: "1",
         [CHILD_CAPABILITY_ENV]: task.capability,
         ...(task.childOptions?.tools ? { [CHILD_TOOLS_ENV]: JSON.stringify(task.childOptions.tools) } : {}),
@@ -127,6 +129,8 @@ export const makeProcessSession = (task: SpawnTask): Effect.Effect<SubagentSessi
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
+    // Prevent an async EPIPE on child.stdin from crashing the parent Pi process when the child exits mid-write.
+    child.stdin?.on("error", () => {});
 
     const failAll = (error: Error) => {
       for (const entry of pending.values()) entry.reject(error);
@@ -203,15 +207,17 @@ export const makeProcessSession = (task: SpawnTask): Effect.Effect<SubagentSessi
       const body = record.method === "input" ? marked(record.title) : undefined;
       const bridge = task.parent.bridge;
       if (!body || !bridge) return reply({ cancelled: true });
+      const respond = (payload: { ok: true; value: string } | { ok: false; error: string }) =>
+        reply({ value: JSON.stringify(payload) });
       try {
-        if (body.kind === "ask") reply({ value: await bridge.ask(body.question, lifetime.signal) });
-        else if (body.kind === "peers") reply({ value: JSON.stringify(bridge.listPeers()) });
+        if (body.kind === "ask") respond({ ok: true, value: await bridge.ask(body.question, lifetime.signal) });
+        else if (body.kind === "peers") respond({ ok: true, value: JSON.stringify(bridge.listPeers()) });
         else if (body.kind === "peer") {
           await bridge.messagePeer(body.id, body.message);
-          reply({ value: "ok" });
+          respond({ ok: true, value: "ok" });
         } else reply({ cancelled: true });
       } catch (error) {
-        reply({ value: `error: ${boundedError(error)}` });
+        respond({ ok: false, error: boundedError(error) });
       }
     };
 
@@ -254,14 +260,20 @@ export const makeProcessSession = (task: SpawnTask): Effect.Effect<SubagentSessi
     };
 
     // Strict JSONL: split only on LF, never on Unicode line separators.
+    // Track searchOffset so multi-chunk lines scan linearly instead of rescanning from 0.
     const decoder = new StringDecoder("utf8");
     let buffer = "";
+    let searchOffset = 0;
     child.stdout!.on("data", (chunk: Buffer) => {
-      buffer += decoder.write(chunk);
-      let newline = buffer.indexOf("\n");
+      const piece = decoder.write(chunk);
+      if (!piece) return;
+      const startOffset = buffer.length;
+      buffer += piece;
+      let lineStart = 0;
+      let newline = buffer.indexOf("\n", Math.max(searchOffset, startOffset));
       while (newline >= 0) {
-        const line = buffer.slice(0, newline).replace(/\r$/, "");
-        buffer = buffer.slice(newline + 1);
+        const line = buffer.slice(lineStart, newline).replace(/\r$/, "");
+        lineStart = newline + 1;
         if (line.trim()) {
           try {
             handleRecord(JSON.parse(line) as RpcRecord);
@@ -269,8 +281,10 @@ export const makeProcessSession = (task: SpawnTask): Effect.Effect<SubagentSessi
             // Ignore a malformed record rather than losing the session.
           }
         }
-        newline = buffer.indexOf("\n");
+        newline = buffer.indexOf("\n", lineStart);
       }
+      if (lineStart > 0) buffer = buffer.slice(lineStart);
+      searchOffset = buffer.length;
     });
     child.stderr!.on("data", (chunk: Buffer) => {
       state.stderr = (state.stderr + chunk.toString("utf8")).slice(-STDERR_TAIL_CHARS);

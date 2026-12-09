@@ -161,6 +161,7 @@ export class SubagentDashboard implements Component {
 
   private closed = false;
   private abortArmed?: string;
+  private renderTimer?: ReturnType<typeof setTimeout>;
   private ticker: ReturnType<typeof setInterval>;
   private unsubChange: () => void;
 
@@ -181,7 +182,16 @@ export class SubagentDashboard implements Component {
     // Elapsed times, token counts, and statuses tick along at 1Hz.
     this.ticker = setInterval(() => this.tui.requestRender(), 1000);
     this.ticker.unref?.();
-    this.unsubChange = view.subscribe(() => this.tui.requestRender());
+    this.unsubChange = view.subscribe(() => this.scheduleRender());
+  }
+
+  private scheduleRender() {
+    if (this.renderTimer) return;
+    this.renderTimer = setTimeout(() => {
+      this.renderTimer = undefined;
+      if (!this.closed) this.tui.requestRender();
+    }, 50);
+    this.renderTimer.unref?.();
   }
 
   private subs(): ReadonlyArray<SubagentSnapshot> {
@@ -191,6 +201,8 @@ export class SubagentDashboard implements Component {
   private cleanup() {
     if (this.closed) return false;
     this.closed = true;
+    if (this.renderTimer) clearTimeout(this.renderTimer);
+    this.renderTimer = undefined;
     clearInterval(this.ticker);
     this.unsubChange();
     return true;

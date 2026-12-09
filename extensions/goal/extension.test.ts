@@ -564,5 +564,37 @@ test("retried errors, repeated resumes, and running subagents keep continuation 
   await h.emit("agent_end", { messages: [] });
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal(h.sent.length, sentBefore + 1);
+
+  // Zero-usage tool turns still trigger automatic continuations.
+  sentBefore = h.sent.length;
+  await h.emit("agent_start");
+  await h.emit("tool_execution_start", { toolName: "read" });
+  await h.emit("agent_end", { messages: [] });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(h.sent.length, sentBefore + 1);
+
+  // Pi user aborts carry stopReason="aborted" and must pause the goal instead of restarting it.
+  sentBefore = h.sent.length;
+  await h.emit("agent_start");
+  await h.emit("tool_execution_start", { toolName: "read" });
+  await h.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal((await goalNow()).status, "paused");
+  assert.equal((await goalNow()).continuationSuppressed?.reason, "interrupted");
+  assert.equal(h.sent.length, sentBefore);
+
+  // Pi 1.8 usage entries and cached tokens count toward the goal token budget.
+  await h.commands.get("goal").handler("resume", h.ctx);
+  const beforeTokens = (await goalNow()).tokensUsed;
+  h.entries.push({
+    type: "usage",
+    id: "usage-subagent-1",
+    kind: "subagent",
+    provider: "test",
+    model: "test-model",
+    usage: { input: 10, output: 20, cacheRead: 70, cacheWrite: 0, totalTokens: 100, cost: {} },
+  });
+  await h.emit("turn_end");
+  assert.equal((await goalNow()).tokensUsed, beforeTokens + 100);
   await h.shutdown();
 });

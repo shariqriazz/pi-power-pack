@@ -725,7 +725,11 @@ const MIN_TRANSCRIPT_BUDGET_BYTES = 50_000;
 export function transcriptBudgetBytes(model: Model<Api>, config: SmartCompactionConfig): number {
   const window = model.contextWindow > 0 ? model.contextWindow : 200_000;
   const inputTokens = Math.max(0, window - computeCompactionTokenCeiling(model, config) - 16_000);
-  const bytes = Math.min(REQUEST_MAX_BYTES, inputTokens * TRANSCRIPT_BYTES_PER_TOKEN) - REQUEST_OVERHEAD_BYTES;
+  const ceiling =
+    typeof config.maxRequestBytes === "number" && config.maxRequestBytes > 0
+      ? Math.min(REQUEST_MAX_BYTES, config.maxRequestBytes)
+      : REQUEST_MAX_BYTES;
+  const bytes = Math.min(ceiling, inputTokens * TRANSCRIPT_BYTES_PER_TOKEN) - REQUEST_OVERHEAD_BYTES;
   return Math.max(MIN_TRANSCRIPT_BUDGET_BYTES, bytes);
 }
 
@@ -789,8 +793,11 @@ export function buildStructuredContext(
   model: Model<Api>,
   toolSources: readonly ToolDefinitionSource[],
   instructions: string,
+  maxRequestBytes = REQUEST_MAX_BYTES,
 ): { context: Context; characters: number; structured: StructuredTail } | undefined {
-  for (let cap = STRUCTURED_MAX_BYTES; cap >= 250_000; cap = Math.floor(cap / 2)) {
+  const requestCeiling = Math.min(REQUEST_MAX_BYTES, maxRequestBytes);
+  const initialCap = Math.min(STRUCTURED_MAX_BYTES, requestCeiling);
+  for (let cap = initialCap; cap >= 250_000; cap = Math.floor(cap / 2)) {
     const tail = selectStructuredTail(messages, model, toolSources, cap);
     if (!tail) return undefined;
     const older = serializeConversationForCompaction(messages.slice(0, tail.start) as AgentMessage[]);
@@ -799,7 +806,7 @@ export function buildStructuredContext(
     const closing = `${trailing ? `<conversation>\n${trailing}\n</conversation>\n\n` : ""}${STRUCTURED_CLOSING_NOTE}\n\n${instructions}`;
     const textBytes =
       Buffer.byteLength(lead) + Buffer.byteLength(closing) + Buffer.byteLength(SMART_COMPACTION_SYSTEM_PROMPT);
-    if (tail.bytes + textBytes > REQUEST_MAX_BYTES) continue;
+    if (tail.bytes + textBytes > requestCeiling) continue;
     return {
       context: {
         systemPrompt: SMART_COMPACTION_SYSTEM_PROMPT,
@@ -940,7 +947,13 @@ export async function runSmartCompaction(options: RunSmartCompactionOptions): Pr
     const attempts: Attempt[] = [];
     for (const [index, plan] of plans.entries()) {
       if (segment.allowStructured && index === 0 && plan.reasoning && plan.reasoning !== "off") {
-        const request = buildStructuredContext(segment.messages, plan.model, options.tools?.() ?? [], instructions);
+        const request = buildStructuredContext(
+          segment.messages,
+          plan.model,
+          options.tools?.() ?? [],
+          instructions,
+          config.maxRequestBytes,
+        );
         if (request) attempts.push({ plan, ...request });
       }
       attempts.push({ plan, context: textContext, characters: segment.transcript.length });

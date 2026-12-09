@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { formatDimensionNote, getAgentDir, resizeImage } from "@earendil-works/pi-coding-agent";
-import type { Api, ImageContent, Model, TextContent } from "@earendil-works/pi-ai";
+import type { Api, ImageContent, Model, TextContent, Usage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 
 /**
@@ -177,10 +177,16 @@ function pruneStore(): void {
   }
 }
 
-function readFileChecked(cwd: string, requested: string): { file: string; bytes: Buffer } {
+function readFileChecked(cwd: string, requested: string, maxFileMB?: number): { file: string; bytes: Buffer } {
   const file = path.resolve(cwd, requested);
   if (!fs.existsSync(file)) throw new Error(`File not found: ${file}`);
-  if (!fs.statSync(file).isFile()) throw new Error(`Not a file: ${file}`);
+  const stat = fs.statSync(file);
+  if (!stat.isFile()) throw new Error(`Not a file: ${file}`);
+  if (maxFileMB && stat.size > maxFileMB * 1024 * 1024) {
+    throw new Error(
+      `${path.basename(file)} is ${(stat.size / 1024 / 1024).toFixed(1)} MB, over the ${maxFileMB} MB limit.`,
+    );
+  }
   return { file, bytes: fs.readFileSync(file) };
 }
 
@@ -188,8 +194,9 @@ function readFileChecked(cwd: string, requested: string): { file: string; bytes:
 async function readImageFile(
   cwd: string,
   requested: string,
+  maxFileMB?: number,
 ): Promise<{ file: string; bytes: Buffer; mimeType: string }> {
-  const { file, bytes } = readFileChecked(cwd, requested);
+  const { file, bytes } = readFileChecked(cwd, requested, maxFileMB);
   const format = await (
     await loadSharp()
   )(bytes)
@@ -272,12 +279,46 @@ function resolveModel(ctx: ExtensionContext, model: string, label: string): Mode
 }
 
 /** Ask the configured image model about one image. */
+export type UsageCallback = (model: Model<Api>, usage: Usage) => void;
+
+function responsesUsage(model: Model<Api>, raw: any): Usage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const input = typeof raw.input_tokens === "number" ? raw.input_tokens : 0;
+  const output = typeof raw.output_tokens === "number" ? raw.output_tokens : 0;
+  const cacheRead =
+    typeof raw.input_tokens_details?.cached_tokens === "number" ? raw.input_tokens_details.cached_tokens : 0;
+  const reasoning =
+    typeof raw.output_tokens_details?.reasoning_tokens === "number" ? raw.output_tokens_details.reasoning_tokens : 0;
+  const totalTokens = typeof raw.total_tokens === "number" ? raw.total_tokens : input + output;
+  if (totalTokens <= 0) return undefined;
+  const uncachedInput = Math.max(0, input - cacheRead);
+  const inputCost = (uncachedInput / 1_000_000) * (model.cost?.input ?? 0);
+  const outputCost = (output / 1_000_000) * (model.cost?.output ?? 0);
+  const cacheReadCost = (cacheRead / 1_000_000) * (model.cost?.cacheRead ?? 0);
+  return {
+    input: uncachedInput,
+    output,
+    cacheRead,
+    cacheWrite: 0,
+    ...(reasoning > 0 ? { reasoning } : {}),
+    totalTokens,
+    cost: {
+      input: inputCost,
+      output: outputCost,
+      cacheRead: cacheReadCost,
+      cacheWrite: 0,
+      total: inputCost + outputCost + cacheReadCost,
+    },
+  };
+}
+
 export async function askVisionModel(
   ctx: ExtensionContext,
   choice: ModelChoice,
   image: ImageContent,
   prompt: string,
   signal?: AbortSignal,
+  onUsage?: UsageCallback,
 ): Promise<string> {
   const model = resolveModel(ctx, choice.model, "image");
   if (!model.input.includes("image")) throw new Error(`Model "${choice.model}" does not accept images.`);
@@ -307,6 +348,7 @@ export async function askVisionModel(
       options as any,
     )
     .result();
+  if (response.usage && response.usage.totalTokens > 0) onUsage?.(model, response.usage);
   if (response.stopReason !== "stop" && response.stopReason !== "length") {
     throw new Error(response.errorMessage || `Image model stopped with "${response.stopReason}".`);
   }
@@ -331,6 +373,7 @@ export async function askMediaModel(
   file: { name: string; bytes: Buffer; mimeType: string },
   question: string,
   signal?: AbortSignal,
+  onUsage?: UsageCallback,
 ): Promise<string> {
   const model = resolveModel(ctx, choice.model, kind);
   if (model.api !== "openai-responses") {
@@ -378,6 +421,8 @@ export async function askMediaModel(
     const detail = body?.error?.message ?? (body ? JSON.stringify(body).slice(0, 300) : response.statusText);
     throw new Error(`The ${kind} model returned HTTP ${response.status}: ${detail}`);
   }
+  const usage = responsesUsage(model, body?.usage);
+  if (usage) onUsage?.(model, usage);
   const text = (body?.output ?? [])
     .flatMap((item: any) => item?.content ?? [])
     .filter((part: any) => part?.type === "output_text" && typeof part.text === "string")
@@ -424,6 +469,22 @@ export default function mediaUnderstanding(pi: ExtensionAPI) {
   let lastUserText = "";
   const views = new Map<string, number>();
   const followUpTools = [...(askImage ? ["ask_image"] : []), ...(images.enabled ? ["view_image"] : [])];
+  const recordUsage =
+    (note: string): UsageCallback =>
+    (model, usage) => {
+      if (typeof pi.appendUsage !== "function" || usage.totalTokens <= 0) return;
+      try {
+        pi.appendUsage({
+          kind: "media-understanding",
+          provider: model.provider,
+          model: model.id,
+          usage,
+          note: note.slice(0, 120),
+        });
+      } catch {
+        // Usage recording is best-effort and must never fail media calls.
+      }
+    };
 
   // The latest request belongs to the branch it was typed on.
   pi.on("session_tree", () => {
@@ -462,7 +523,14 @@ export default function mediaUnderstanding(pi: ExtensionAPI) {
       mapLimited(list, DESCRIBE_CONCURRENCY, async (image) => {
         try {
           const file = storeImage(image, list.length === 1 ? original : undefined);
-          const description = await askVisionModel(ctx, images, image, purpose, ctx.signal);
+          const description = await askVisionModel(
+            ctx,
+            images,
+            image,
+            purpose,
+            ctx.signal,
+            recordUsage("describe image"),
+          );
           return { image, text: descriptionBlock(images.model, file, description, followUpTools) };
         } catch (error) {
           if (ctx.signal?.aborted) throw error;
@@ -521,11 +589,6 @@ export default function mediaUnderstanding(pi: ExtensionAPI) {
         ...(event.structuredContent === undefined ? {} : { structuredContent: event.structuredContent }),
       };
     });
-  } else {
-    pi.on("input", (event) => {
-      lastUserText = event.text;
-      return { action: "continue" };
-    });
   }
 
   if (images.enabled) {
@@ -547,7 +610,7 @@ export default function mediaUnderstanding(pi: ExtensionAPI) {
             `The current model cannot see images${askImage ? "; use ask_image to ask about it instead" : ""}.`,
           );
         }
-        const source = await readImageFile(ctx.cwd, params.path);
+        const source = await readImageFile(ctx.cwd, params.path, config.maxFileMB);
         const key = `${createHash("sha256").update(source.bytes).digest("hex")}:${params.region?.join(",") ?? "full"}`;
         const count = (views.get(key) ?? 0) + 1;
         if (config.maxViewsPerImage > 0 && count > config.maxViewsPerImage) {
@@ -607,14 +670,21 @@ export default function mediaUnderstanding(pi: ExtensionAPI) {
         region: regionSchema,
       }),
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        const source = await readImageFile(ctx.cwd, params.path);
+        const source = await readImageFile(ctx.cwd, params.path, config.maxFileMB);
         const crop = params.region ? await cropImage(source.bytes, params.region) : undefined;
         const image: ImageContent = crop?.image ?? {
           type: "image",
           data: source.bytes.toString("base64"),
           mimeType: source.mimeType,
         };
-        const answer = await askVisionModel(ctx, images, image, params.question, signal);
+        const answer = await askVisionModel(
+          ctx,
+          images,
+          image,
+          params.question,
+          signal,
+          recordUsage(`ask_image ${path.basename(params.path)}`),
+        );
         return {
           content: [{ type: "text", text: crop ? `${crop.note}\n${answer}` : answer }],
           details: { path: params.path, region: params.region },
@@ -662,6 +732,7 @@ export default function mediaUnderstanding(pi: ExtensionAPI) {
           { name: path.basename(file), bytes: fs.readFileSync(file), mimeType },
           params.question,
           signal,
+          recordUsage(`ask_${kind} ${path.basename(file)}`),
         );
         return { content: [{ type: "text", text: answer }], details: { path: params.path, bytes: size } };
       },

@@ -81,4 +81,24 @@ test("activity dock is shared across separately loaded module copies and ignores
   clearActivitySource(parent, "tasks");
   copy.clearActivitySource(parent, "terminals");
   assert.equal(widget, undefined);
+
+  let setCalls = 0;
+  const counted = {
+    hasUI: true,
+    ui: {
+      setWidget(_id: string, value: unknown) {
+        setCalls++;
+        widget = value;
+      },
+    },
+  } as any;
+  setActivitySource(counted, "subagents", [
+    { id: "sa-1", label: "Subagent", title: "Work", detail: "1s", state: "active" },
+  ]);
+  setActivitySource(counted, "subagents", [
+    { id: "sa-1", label: "Subagent", title: "Work", detail: "1s", state: "active" },
+  ]);
+  assert.equal(setCalls, 1, "identical source rows skip redundant setWidget calls");
+  clearActivitySource(counted, "subagents");
+  assert.equal(setCalls, 2);
 });

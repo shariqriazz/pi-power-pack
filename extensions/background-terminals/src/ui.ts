@@ -57,11 +57,11 @@ class OutputLineCache {
   private key = "";
   private lines: string[] = [];
 
-  get(snapshot: TerminalSnapshot, width: number): string[] {
+  get(snapshot: TerminalSnapshot, width: number, source?: () => string): string[] {
     const key = `${snapshot.id}:${snapshot.output.version}:${width}`;
     if (key !== this.key) {
       this.key = key;
-      this.lines = outputLines(snapshot.output.text, width);
+      this.lines = outputLines(source ? source() : snapshot.output.text, width);
     }
     return this.lines;
   }
@@ -106,6 +106,7 @@ export async function openTerminalDashboard(ctx: ExtensionCommandContext, view: 
 export class TerminalDashboard implements Component {
   private closed = false;
   private killArmed?: string;
+  private renderTimer?: ReturnType<typeof setTimeout>;
   private readonly ticker: ReturnType<typeof setInterval>;
   private readonly unsubscribe: () => void;
   private readonly tui: TUI;
@@ -132,12 +133,23 @@ export class TerminalDashboard implements Component {
     this.done = done;
     this.ticker = setInterval(() => this.tui.requestRender(), 1000);
     this.ticker.unref?.();
-    this.unsubscribe = this.view.subscribe(() => this.tui.requestRender());
+    this.unsubscribe = this.view.subscribe(() => this.scheduleRender());
+  }
+
+  private scheduleRender(): void {
+    if (this.renderTimer) return;
+    this.renderTimer = setTimeout(() => {
+      this.renderTimer = undefined;
+      if (!this.closed) this.tui.requestRender();
+    }, 50);
+    this.renderTimer.unref?.();
   }
 
   private close(id: string | null): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.renderTimer) clearTimeout(this.renderTimer);
+    this.renderTimer = undefined;
     clearInterval(this.ticker);
     this.unsubscribe();
     this.done(id);
@@ -145,6 +157,8 @@ export class TerminalDashboard implements Component {
 
   dispose(): void {
     if (!this.closed) {
+      if (this.renderTimer) clearTimeout(this.renderTimer);
+      this.renderTimer = undefined;
       clearInterval(this.ticker);
       this.unsubscribe();
     }
@@ -282,7 +296,9 @@ export class TerminalDashboard implements Component {
       "",
       ` ${theme.fg("muted", "LATEST")}`,
     ];
-    const output = this.outputCache.get(terminal, Math.max(10, width - 2));
+    const output = this.outputCache.get(terminal, Math.max(10, width - 2), () =>
+      this.view.tail ? this.view.tail(terminal.id, 16_384) : terminal.output.text.slice(-16_384),
+    );
     const room = Math.max(1, height - lines.length - 2);
     lines.push(...output.slice(-room).map((line) => ` ${theme.fg("toolOutput", line)}`));
     lines.push("", ` ${theme.fg("dim", terminal.cwd)}`);
