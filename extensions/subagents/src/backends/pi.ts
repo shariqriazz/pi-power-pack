@@ -31,7 +31,7 @@ import {
   shutdownAndDisposeChildSession,
 } from "../../../shared/child-session.ts";
 import { createToolCallTimeoutGuard } from "../tool-call-timeout.ts";
-import { hideFusionSkill } from "../fusion.ts";
+import { hideFusionSkill, installFusionReview } from "../fusion.ts";
 import { makeProcessSession } from "./pi-process.ts";
 
 const CHILD_SHUTDOWN_TIMEOUT_MS = 5_000;
@@ -509,7 +509,15 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
     const { loader, settingsManager } = await createChildResources({
       cwd: task.cwd,
       projectTrusted: task.parent.projectTrusted,
-      extensionFactories: [capabilityGuardExtension(task.capability, task.childOptions?.tools), hideFusionSkill],
+      extensionFactories: [
+        capabilityGuardExtension(task.capability, task.childOptions?.tools),
+        hideFusionSkill,
+        (pi) => {
+          const bridge = task.parent.bridge;
+          if (task.fusionReviewTurns && bridge)
+            installFusionReview(pi, task.fusionReviewTurns, (question, ctx) => bridge.ask(question, ctx.signal));
+        },
+      ],
       noSkills: task.childOptions?.skills === false,
       noContextFiles: task.childOptions?.contextFiles === false,
       noExtensions: task.childOptions?.extensions === false,

@@ -21,6 +21,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import goalExtension from "../goal/extension.ts";
+import { installFusionReview } from "../subagents/src/fusion.ts";
 import { settlementDelivery } from "./settlement-delivery.ts";
 
 async function withSession(
@@ -85,6 +86,40 @@ async function withSession(
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("Fusion pauses after repeated shell failure and delivers the lead decision before more work", async () => {
+  const questions: string[] = [];
+  const checkpoint: InlineExtension = (pi: ExtensionAPI) => {
+    installFusionReview(pi, 40, async (question) => {
+      questions.push(question);
+      return "Use the supported API";
+    });
+    pi.registerTool({
+      name: "bash",
+      label: "Test shell",
+      description: "Simulate a failed check",
+      parameters: Type.Object({ command: Type.String() }),
+      async execute() {
+        throw new Error("old API rejected");
+      },
+    });
+  };
+  await withSession([checkpoint], async ({ session, faux }) => {
+    let received = false;
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("bash", { command: "check" })]),
+      fauxAssistantMessage([fauxToolCall("bash", { command: "check" })]),
+      (context) => {
+        received = JSON.stringify(context.messages).includes("Use the supported API");
+        return fauxAssistantMessage("RESULT: BLOCKED (API mismatch)");
+      },
+    ]);
+    await session.prompt("Verify changes.");
+    assert.equal(questions.length, 1);
+    assert.match(questions[0], /Repeated shell failure: check/);
+    assert.ok(received);
+  });
+});
 
 test("real Pi session.abort() produces stopReason=aborted and pauses an active Goal without restarting", async () => {
   let abortNow: (() => void) | undefined;

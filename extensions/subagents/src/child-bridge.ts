@@ -11,11 +11,12 @@ import { Type } from "typebox";
 import { CHILD_EXCLUDED_TOOL_NAMES } from "../../shared/child-session.ts";
 import { childToolAllowed } from "./backends/pi.ts";
 import type { CapabilityMode } from "./config.ts";
-import { hideFusionSkill } from "./fusion.ts";
+import { hideFusionSkill, installFusionReview } from "./fusion.ts";
 
 export const CHILD_ENV = "PI_SUBAGENT_CHILD";
 export const CHILD_CAPABILITY_ENV = "PI_SUBAGENT_CAPABILITY";
 export const CHILD_TOOLS_ENV = "PI_SUBAGENT_TOOLS";
+export const CHILD_REVIEW_ENV = "PI_SUBAGENT_REVIEW_TURNS";
 export const CHILD_BRIDGE_ENV = "PI_SUBAGENT_BRIDGE";
 /** Prefix that marks bridge traffic among ordinary extension UI requests. */
 export const BRIDGE_MARK = "pi-subagent-bridge:";
@@ -67,6 +68,8 @@ export default function childBridge(pi: ExtensionAPI) {
   hideFusionSkill(pi);
 
   if (process.env[CHILD_BRIDGE_ENV] !== "1") return;
+  const limit = Number(process.env[CHILD_REVIEW_ENV]);
+  if (limit > 0) installFusionReview(pi, limit, (question, ctx) => request(ctx, { kind: "ask", question }, ctx.signal));
   pi.registerTool({
     name: "message_parent",
     label: "Message Parent",

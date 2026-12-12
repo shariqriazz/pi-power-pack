@@ -1,6 +1,6 @@
 ---
 name: subagents
-description: Use only when the user explicitly asks Pi to use subagents, delegate work, run agents in parallel, or explicitly names this skill, or when Fusion mode is on. Do not invoke merely because a task is large, complex, multi-domain, or potentially parallelizable.
+description: Use only when the user explicitly asks Pi to use subagents, delegate work, run agents in parallel, or explicitly names this skill, or when Fusion mode is on. Do not use merely because a task is large, complex, multi-domain, or potentially parallelizable.
 compatibility: Pi with the Pi-only subagents extension and its spawn, task, messaging, question, profile, dashboard, and worktree tools.
 ---
 
@@ -10,13 +10,13 @@ Pi child agents each get their own context window and persistent session, cannot
 
 ## Activation boundary
 
-Delegate only when the user explicitly asks for it. Task size or convenience is not authorization. The exception is Fusion mode (`"fusion": true` in `subagents.json`): the user has already authorized delegation, and the `fusion` skill decides what to hand off. If the user asks only to set up or explain delegation, do not start productive work beyond that request.
+Delegate only when the user explicitly asks for it. Task size or convenience is not authorization. Explicitly enabling Pi Fusion is a standing request to delegate within scope while active. The `fusion` skill covers automatic sidekick reuse and dependent handoffs. A request to work solo still wins. If the user asks only to set up or explain delegation, do not start productive work beyond that request.
 
 ## Choose the operation
 
 - `spawn_agent` starts one background child; `task` starts a batch of independent children and reserves capacity for all of them or none. Both return as soon as the children start.
 - `send_message` steers a running child or starts the next turn of an idle one. Use it instead of spawning a duplicate.
-- `resume_from` on `spawn_agent` continues a finished or cancelled child with its full transcript, including children from earlier Pi sessions. It keeps the child's stored profile, capability, and worktree unless you override them; a child that is still loaded rejects overrides.
+- `resume_from` on `spawn_agent` continues a finished or cancelled child with its full transcript, including children from earlier Pi sessions. It keeps the child's stored profile, capability, worktree and available model unless overridden. A loaded child rejects overrides.
 - `check_agent` shows one child's current activity. `wait_agent` collects results that are already available and lists the rest as pending; it never blocks.
 - `close_agent` stops exact running children and keeps their partial transcripts.
 - Use `list_agents` or `list_agent_profiles` only when you need live ids, profiles, personas, or defaults for an immediate decision.
@@ -25,7 +25,7 @@ Delegate only when the user explicitly asks for it. Task size or convenience is 
 
 When a child finishes, its summary arrives as a new message that starts your next turn. Results that land while you are still working are held and delivered together when your turn ends; one that `wait_agent` already returned is not delivered again.
 
-After dispatch:
+After ordinary background dispatch (not a dependent Fusion handoff):
 
 1. Continue only parent work that is independently useful to the requested result.
 2. If none remains, end the turn. A short progress note is enough when the user needs one.
@@ -70,7 +70,7 @@ Inspect a finished worktree child with `apply_agent_changes` before integrating 
 
 ## Completion gate
 
-A child's report is evidence to review, not proof. Before answering the user:
+A child's report is a claim, not proof. A finished run may report failed checks or blocked work. Before answering the user:
 
 1. Read the complete result.
 2. Inspect the changed files or live state.

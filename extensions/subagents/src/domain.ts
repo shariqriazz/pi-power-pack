@@ -69,6 +69,7 @@ export interface SpawnTask {
   readonly persona?: string;
   readonly isolation: IsolationMode;
   readonly maxConcurrent: number;
+  readonly fusionReviewTurns?: number;
   /** Independent concurrency pool; subagents without one share `default`. */
   readonly concurrencyGroup?: string;
   readonly worktree?: WorktreeInfo;

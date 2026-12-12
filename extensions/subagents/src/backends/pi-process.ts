@@ -22,6 +22,7 @@ import {
   CHILD_CAPABILITY_ENV,
   CHILD_ENV,
   CHILD_TOOLS_ENV,
+  CHILD_REVIEW_ENV,
   type BridgeRequest,
 } from "../child-bridge.ts";
 import { boundedError, resolvePiModel, settledOutcome, translateSessionEvent } from "./pi.ts";
@@ -121,6 +122,7 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
       PI_CODING_AGENT_DIR: getAgentDir(),
       [CHILD_ENV]: "1",
       [CHILD_CAPABILITY_ENV]: task.capability,
+      [CHILD_REVIEW_ENV]: String(task.fusionReviewTurns ?? 0),
       ...(task.childOptions?.tools ? { [CHILD_TOOLS_ENV]: JSON.stringify(task.childOptions.tools) } : {}),
       ...(task.parent.bridge ? { [CHILD_BRIDGE_ENV]: "1" } : {}),
     },

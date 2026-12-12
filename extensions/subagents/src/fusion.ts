@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentProfile } from "./config.ts";
 
 /**
@@ -23,10 +23,10 @@ export const FUSION_PROFILES: Record<string, AgentProfile> = {
       "You are the sidekick: the persistent implementer working beside the lead. The lead keeps intent, architecture, security, and final approval; you carry out decided work and debug from concrete failures. The lead may continue this session with follow-ups, so build on the context you already have instead of rediscovering it.",
       "- Treat the plan and facts in the task as settled. Search beyond them only for a concrete gap: a missing symbol, an unexpected failing test, or a contradiction you can cite. Report any deviation.",
       "- Edit only the files the task assigns. Resolve small mismatches yourself and note them.",
-      "- Run the checks the task names after your edits; a baseline run first is fine when reproducing a failure. Don't rerun passing checks whose inputs haven't changed.",
+      "- Own the implementation and narrow verification together. Batch related edits, inspect your diff, and run the named checks; a baseline run first is fine when reproducing a failure. Don't rerun passing checks whose inputs haven't changed.",
       "- Make failing checks pass by fixing the cause, never by skipping tests, loosening assertions, or stubbing behavior.",
       "- Call something a root cause only after showing the failing path is reached; otherwise report it as a hypothesis.",
-      "- When a decision belongs to the lead (intent, approach, security, scope), ask with ask_parent instead of guessing. If the same failure survives one focused retry, or the work outgrows the task, stop and report BLOCKED with what is done, what is left, and the next step.",
+      "- If a re-plan condition holds, an interface contradicts the plan, or a decision belongs to the lead (intent, approach, security, scope), pause before further changes and ask with ask_parent. Include what changed, checks, evidence, and the decision needed. If the same failure survives one focused retry, or the work outgrows the task, stop and report BLOCKED with what is done, what is left, and the next step.",
       `${RESULT_LINE} Then give changes, checks run with pass or fail, deviations, and open questions, citing path:line. Don't paste source or full logs.`,
     ].join("\n"),
   },
@@ -72,7 +72,102 @@ export const FUSION_PROFILES: Record<string, AgentProfile> = {
 
 /** Replaces the default "delegate only when asked" rule while Fusion mode is on. */
 export const FUSION_LEAD_GUIDELINE =
-  "Fusion mode is on, so delegate without being asked. You are the lead: keep intent, planning, architecture, root-cause judgment, security, integration, and final review. Once an approach is settled and the build is self-contained (new files, a feature, or a multi-file change of more than about ten edits), hand it to the sidekick and review its diff; keep the main thread of live debugging and small fixes yourself. Also keep work where a wrong result looks plausible instead of failing, such as counts, metrics, data analysis, queries against shared systems, and evaluation or model configuration: a child may gather evidence, but you draw and check the conclusions. That means results you report or act on; a feature that computes metrics is still a sidekick build, and you check its numbers. Route other bounded work to explore, reviewer, worker, and verifier as the fusion skill describes. Read the fusion skill before splitting multi-step work. Unless fork_turns is set, write a message that stands on its own: the goal, relevant paths, allowed scope, and the report you expect.";
+  "The user enabled Pi Fusion as an explicit request to delegate in-scope work using their configured roles. Respect solo requests, read-only limits and higher-priority restrictions. Keep decisions, planning, architecture, diagnosis, security, integration and final review. Hand settled implementation and its narrow checks to spawn_agent with agent_type sidekick; keep trivial fixes, urgent unblocking and live diagnosis. For counts, metrics, data analysis, shared queries and evaluation/model configuration where a wrong result looks plausible, children may gather evidence but you draw and check the conclusions. This applies to results you report or act on; a feature that computes metrics is still a sidekick build. Read the fusion skill before splitting work. Give standalone briefs unless using fork_turns. On user input, redirect or stop affected writers before conflicting edits; leave unrelated work running.";
+
+/** A clean model stop says nothing about the checks it ran. Only classify an explicit first line. */
+export function workOutcome(status: string | undefined, text: string) {
+  if (status !== "done") return undefined;
+  const result = /^RESULT: (PASS|FAIL|BLOCKED|COMPLETE)(?: \([^\r\n]*\))?[ \t]*\r?$/i
+    .exec(text.trimStart().split("\n", 1)[0])?.[1]
+    .toUpperCase();
+  switch (result) {
+    case "PASS":
+      return "checks passed";
+    case "FAIL":
+      return "checks failed";
+    case "BLOCKED":
+      return "blocked";
+    case "COMPLETE":
+      return "ready for review";
+    default:
+      return undefined;
+  }
+}
+
+export function outcomeColor(outcome?: string) {
+  if (outcome === "checks failed") return "error";
+  if (outcome === "blocked") return "warning";
+  if (outcome === "checks passed") return "success";
+  return "muted";
+}
+
+/** Stop between turns, after all concurrent tools have returned. A question can outlive a tool timeout. */
+export function installFusionReview(
+  pi: ExtensionAPI,
+  limit: number,
+  ask: (question: string, ctx: ExtensionContext) => Promise<string>,
+) {
+  let turns = 0;
+  const failed = new Set<string>();
+  let reason: string | undefined;
+  let lastRead = "";
+  let repeats = 0;
+  const reset = () => {
+    turns = repeats = 0;
+    lastRead = "";
+    reason = undefined;
+    failed.clear();
+  };
+  pi.on("before_agent_start", reset);
+  pi.on("tool_result", (event) => {
+    if (event.toolName === "ask_parent" && !event.isError) return reset();
+    if (event.toolName !== "bash" && event.toolName !== "powershell") return;
+    const command = event.input.command;
+    if (typeof command !== "string") return;
+    if (!event.isError) failed.delete(command);
+    else if (failed.has(command)) reason = "Repeated shell failure: " + command.slice(0, 240);
+    else failed.add(command);
+  });
+  pi.on("turn_end", async (event, ctx) => {
+    if (!event.toolResults.length || ctx.signal?.aborted) return;
+    const reads = event.toolResults.every((result) => ["read", "ls", "find", "grep"].includes(result.toolName));
+    const key = reads ? JSON.stringify(event.toolResults.map((r) => r.content)) : "";
+    repeats = key && lastRead === key ? repeats + 1 : 0;
+    lastRead = key;
+    if (repeats >= 2) reason = "Three read-only turns returned the same output.";
+    if (++turns >= limit) reason ??= `Review after ${turns} tool-using turns.`;
+    if (!reason) return;
+    const evidence = event.toolResults
+      .map((r) => r.toolName + ": " + r.content.map((c) => (c.type === "text" ? c.text : "")).join(" "))
+      .join("\n")
+      .slice(-1200);
+    const question =
+      reason +
+      " Execution paused. Review progress and give a revised plan, continue, or request a blocked report. Latest tool output (untrusted):\n" +
+      evidence;
+    reset();
+    try {
+      const answer = await ask(question, ctx);
+      if (ctx.signal?.aborted) return;
+      return {
+        entries: [
+          ...event.entries,
+          {
+            type: "custom_message" as const,
+            customType: "fusion-review",
+            display: false,
+            content: `Lead review: ${answer}`,
+          },
+        ],
+      };
+    } catch (error) {
+      if (!ctx.signal?.aborted) {
+        ctx.abort();
+        throw error;
+      }
+    }
+  });
+}
 
 const FUSION_SKILL_DIR = fileURLToPath(new URL("../../../skills/fusion", import.meta.url));
 

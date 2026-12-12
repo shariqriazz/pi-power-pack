@@ -13,6 +13,7 @@ import { formatElapsed, latestText, type SubagentSnapshot } from "../domain.ts";
 import { contextPercent, formatContextUtilization } from "../../../shared/context-utilization.ts";
 import { joinSides, meter, oneLine, padLine, stateLabel, viewportSlice } from "../../../shared/tui-dashboard.ts";
 import type { SubagentReadModel } from "../manager.ts";
+import { workOutcome, outcomeColor } from "../fusion.ts";
 import { buildTranscriptLines } from "./transcript.ts";
 
 function configuredKeys(keybindings: KeybindingsManager, binding: Parameters<KeybindingsManager["getKeys"]>[0]) {
@@ -24,7 +25,7 @@ function statusGlyph(snap: SubagentSnapshot, theme: Theme): string {
     case "running":
       return theme.fg("warning", "■");
     case "done":
-      return theme.fg("success", "■");
+      return theme.fg(outcomeColor(workOutcome(snap.status, snap.finalText)), "■");
     case "error":
       return theme.fg("error", "■");
     case "cancelled":
@@ -37,7 +38,10 @@ function statusWord(snap: SubagentSnapshot, theme: Theme): string {
     case "running":
       return theme.fg("warning", "running");
     case "done":
-      return theme.fg("success", "done");
+      return theme.fg(
+        outcomeColor(workOutcome(snap.status, snap.finalText)),
+        workOutcome(snap.status, snap.finalText) ?? "done",
+      );
     case "error":
       return theme.fg("error", "failed");
     case "cancelled":
@@ -286,15 +290,21 @@ export class SubagentDashboard implements Component {
     const bodyHeight = Math.max(7, rows - 6);
     const innerWidth = Math.max(1, width - 2);
     const running = subs.filter((snap) => snap.status === "running").length;
-    const done = subs.filter((snap) => snap.status === "done").length;
-    const failed = subs.filter((snap) => snap.status === "error").length;
+    const blocked = subs.filter((s) => workOutcome(s.status, s.finalText) === "blocked").length;
+    const failed = subs.filter(
+      (s) => s.status === "error" || workOutcome(s.status, s.finalText) === "checks failed",
+    ).length;
+    const done = subs.filter(
+      (s) => s.status === "done" && !["checks failed", "blocked"].includes(workOutcome(s.status, s.finalText) ?? ""),
+    ).length;
     const cancelled = subs.filter((snap) => snap.status === "cancelled").length;
     const selected = subs[this.selection.index];
 
     const headerLeft = theme.fg("accent", theme.bold("Subagent operations"));
     const counts = [
       running > 0 ? stateLabel(theme, "warning", `${running} running`) : "",
-      done > 0 ? stateLabel(theme, "success", `${done} done`) : "",
+      done > 0 ? stateLabel(theme, "muted", `${done} done`) : "",
+      blocked > 0 ? stateLabel(theme, "warning", `${blocked} blocked`) : "",
       failed > 0 ? stateLabel(theme, "error", `${failed} failed`) : "",
       cancelled > 0 ? stateLabel(theme, "muted", `${cancelled} cancelled`) : "",
     ]
@@ -383,14 +393,14 @@ export class SubagentDashboard implements Component {
       snap.status === "running"
         ? "warning"
         : snap.status === "done"
-          ? "success"
+          ? outcomeColor(workOutcome(snap.status, snap.finalText))
           : snap.status === "cancelled"
             ? "muted"
             : "error";
     const percent = contextPercent(snap.usage);
     const activeTools = snap.liveTools.filter((tool) => !tool.done);
     const lines: string[] = [
-      ` ${stateLabel(theme, state, snap.status === "error" ? "failed" : snap.status)} ${theme.fg("accent", theme.bold(oneLine(snap.title)))}`,
+      ` ${stateLabel(theme, state, snap.status === "error" ? "failed" : (workOutcome(snap.status, snap.finalText) ?? snap.status))} ${theme.fg("accent", theme.bold(oneLine(snap.title)))}`,
       ` ${theme.fg("dim", snap.id)} ${theme.fg("muted", `· ${formatElapsed(snap)} · ${snap.turns} turn${snap.turns === 1 ? "" : "s"}`)}`,
       "",
       ` ${theme.fg("muted", "MODEL")} ${theme.fg("text", snap.meta.modelLabel ?? "inherit")}`,
@@ -602,7 +612,7 @@ export class TakeoverView implements Component, Focusable {
     const header =
       `${statusGlyph(snap, theme)} ` +
       theme.fg("accent", theme.bold(`${snap.id} · ${snap.title}`)) +
-      theme.fg("muted", ` · ${snap.status} · ${formatElapsed(snap)}`) +
+      theme.fg("muted", ` · ${workOutcome(snap.status, snap.finalText) ?? snap.status} · ${formatElapsed(snap)}`) +
       theme.fg("dim", ` · ${snap.backend}: ${snap.meta.modelLabel ?? "?"}`) +
       (utilization ? theme.fg("dim", ` · ${utilization}`) : "");
     lines.push(truncateToWidth(header, width));

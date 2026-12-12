@@ -1,6 +1,6 @@
 import type { ExtensionContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { fuzzyFilter, Input, Key, matchesKey, truncateToWidth, type TUI } from "@earendil-works/pi-tui";
-import { frameBottom, frameTop, framedRow, joinSides, padLine } from "../shared/tui-dashboard.ts";
+import { frameBottom, frameTop, framedRow, joinSides, padLine } from "./tui-dashboard.ts";
 
 export type ModelPickerItem = {
   provider: string;

@@ -210,10 +210,18 @@ test("fusion mode is off by default and adds tiered profiles when enabled", () =
     assert.equal(off.fusion, false);
     assert.equal(off.profiles.sidekick, undefined);
     assert.equal(off.profiles.explore?.tier, undefined);
+    saveConfigDocument("project", cwd, JSON.stringify({ fusion: true }));
+    assert.equal(loadSubagentConfig(cwd, true).fusion, false, "project settings cannot grant delegation");
+    assert.equal(loadSubagentConfig(cwd, true, { fusion: true }).fusion, true);
 
     saveConfigDocument("global", cwd, JSON.stringify({ fusion: true }));
     const on = loadSubagentConfig(cwd, true);
     assert.equal(on.fusion, true);
+    assert.equal(on.fusionReviewTurns, 40);
+    assert.throws(
+      () => saveConfigDocument("global", cwd, JSON.stringify({ fusionReviewTurns: 0 })),
+      /fusionReviewTurns/,
+    );
     assert.deepEqual(
       Object.fromEntries(
         ["sidekick", "explore", "reviewer", "worker", "verifier", "general-purpose"].map((name) => [

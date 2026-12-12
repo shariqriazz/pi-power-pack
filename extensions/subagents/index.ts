@@ -58,7 +58,6 @@ import {
   CAPABILITY_MODES,
   ISOLATION_MODES,
   loadConfigDocument,
-  loadSubagentConfig,
   resolveProfile,
   saveConfigDocument,
   type CapabilityMode,
@@ -66,7 +65,9 @@ import {
   type IsolationMode,
 } from "./src/config.ts";
 import { buildTaskPrompt, forkConversation, parseForkTurns } from "./src/context.ts";
-import { FUSION_LEAD_GUIDELINE, isFusionSkill } from "./src/fusion.ts";
+import { FUSION_LEAD_GUIDELINE, isFusionSkill, outcomeColor, workOutcome } from "./src/fusion.ts";
+import { createHandoffs } from "./src/handoff.ts";
+import { createFusionControls, samePair } from "./src/ui/fusion.ts";
 import {
   applyAgentWorktree,
   createAgentWorktree,
@@ -111,6 +112,7 @@ interface WaitAgentDetails {
     id: string;
     title: string;
     status: SubagentSnapshot["status"];
+    outcome?: string;
   }>;
   pending: string[];
 }
@@ -164,6 +166,8 @@ export default function (pi: ExtensionAPI) {
   // A process-runtime child is managed by its parent; it must not manage children itself.
   if (process.env[CHILD_ENV] === "1") return;
   const deliverSettlement = settlementDelivery(pi);
+  const handoffs = createHandoffs(pi, deliverSettlement);
+  const controls = createFusionControls(pi);
   let managerInstance: SubagentManagerShape | undefined;
   let ui: ExtensionUIContext | undefined;
   let activityContext: ExtensionContext | undefined;
@@ -176,6 +180,7 @@ export default function (pi: ExtensionAPI) {
     {
       title: string;
       question: string;
+      senderId: string;
       resolve: (reply: string) => void;
       reject: (error: Error) => void;
     }
@@ -251,10 +256,13 @@ export default function (pi: ExtensionAPI) {
         const onAbort = () => {
           pendingQuestions.delete(id);
           cleanup();
+          if (![...pendingQuestions.values()].some((q) => q.senderId === senderId)) handoffs.answered(senderId);
           reject(new Error("Parent question aborted."));
         };
         signal?.addEventListener("abort", onAbort, { once: true });
+        handoffs.question(senderId);
         pendingQuestions.set(id, {
+          senderId,
           title,
           question,
           resolve: (reply) => {
@@ -371,7 +379,7 @@ export default function (pi: ExtensionAPI) {
     ctx: ExtensionContext,
     options: SpawnOptions,
   ): Promise<PreparedSpawn> => {
-    const config = loadSubagentConfig(ctx.cwd, ctx.isProjectTrusted(), { resumable: Boolean(options.resumeFrom) });
+    const config = controls.config(ctx, Boolean(options.resumeFrom));
     const liveSource = options.resumeFrom ? manager.view.get(options.resumeFrom) : undefined;
     if (liveSource?.status === "running") {
       throw new Error(`Cannot resume running subagent "${options.resumeFrom}"; use send_message instead.`);
@@ -394,14 +402,8 @@ export default function (pi: ExtensionAPI) {
           `Subagent "${liveSource.id}" is still loaded and keeps its existing settings; omit ${overrides.join(", ")} or close it first.`,
         );
       }
-      const liveProfile = resolveProfile(config, {
-        agentType: liveSource.meta.agentType,
-        persona: liveSource.meta.persona,
-      });
-      await manager.send(
-        liveSource.id,
-        buildTaskPrompt(options.message, liveProfile.instructions, liveProfile.persona),
-      );
+      await manager.send(liveSource.id, options.message);
+      persistSnapshot(manager.view.get(liveSource.id)!);
       return { resumed: manager.view.get(liveSource.id)!, cleanup: async () => {} };
     }
     const archivedSource = options.resumeFrom ? latestRecord(options.resumeFrom) : undefined;
@@ -486,6 +488,10 @@ export default function (pi: ExtensionAPI) {
           persona: profile.persona,
           isolation: profile.isolation,
           maxConcurrent: config.maxConcurrent,
+          fusionReviewTurns:
+            config.fusion && ["sidekick", "worker"].includes(profile.agentType)
+              ? (config.fusionReviewTurns ?? 40)
+              : undefined,
           worktree,
           resumeSessionFile,
           preferredId,
@@ -570,13 +576,19 @@ export default function (pi: ExtensionAPI) {
           output: truncatedOutput(snap),
         }),
         display: true,
-        details: { id: snap.id, title: snap.title, status: snap.status },
+        details: {
+          id: snap.id,
+          title: snap.title,
+          status: snap.status,
+          outcome: workOutcome(snap.status, snap.finalText),
+        },
       },
       resultKey(snap.id),
     );
   };
 
   const onSettled = (snap: SubagentSnapshot, consumed: boolean) => {
+    handoffs.finish(snap.id);
     persistSnapshot(snap);
     if (snap.meta.origin === "btw") {
       pi.appendEntry<BtwEntryData>(BTW_ENTRY_TYPE, {
@@ -634,6 +646,7 @@ export default function (pi: ExtensionAPI) {
       pending.reject(new Error("Parent Pi session shut down before replying."));
     }
     pendingQuestions.clear();
+    handoffs.clear();
     if (statusTimer) clearTimeout(statusTimer);
     statusTimer = undefined;
     unsubStatus?.();
@@ -646,12 +659,34 @@ export default function (pi: ExtensionAPI) {
     await closing?.disposeAll();
   });
 
+  pi.on("context", (event, ctx) => {
+    if (!managerInstance || event.messages.at(-1)?.role !== "user" || !controls.config(ctx).fusion) return;
+    const active = managerInstance.view
+      .list()
+      .filter((s) => s.status === "running" && s.meta.capability !== "read-only");
+    if (!active.length) return;
+    return {
+      messages: [
+        ...event.messages,
+        {
+          role: "custom" as const,
+          customType: "fusion-active",
+          display: false,
+          timestamp: Date.now(),
+          content:
+            "Active subagents (may still be changing files): " +
+            active.map((s) => `${s.id} (${s.meta.agentType}, ${s.liveTools[0]?.name ?? "working"})`).join(", "),
+        },
+      ],
+    };
+  });
+
   // Fusion mode swaps the lead's activation rule and reveals the fusion skill.
   // Children never have spawn_agent; they also hide the skill through hideFusionSkill.
   pi.on("before_agent_start", (event, ctx) => {
     const options = event.systemPromptOptions;
     const lead = options.selectedTools.includes("spawn_agent");
-    const fusion = lead && loadSubagentConfig(ctx.cwd, ctx.isProjectTrusted()).fusion;
+    const fusion = lead && controls.config(ctx).fusion;
     if (fusion && options.toolGuidelines.spawn_agent) {
       options.toolGuidelines.spawn_agent = options.toolGuidelines.spawn_agent.map((guideline) =>
         guideline === SUBAGENT_SPAWN_PROMPT_GUIDELINES[0] ? FUSION_LEAD_GUIDELINE : guideline,
@@ -710,23 +745,71 @@ export default function (pi: ExtensionAPI) {
         }),
       ),
       resume_from: Type.Optional(Type.String({ description: "Id of a finished subagent to continue." })),
+      workstream: Type.Optional(
+        Type.String({ minLength: 1, maxLength: 100, description: "Fusion sidekick thread; omit for the default." }),
+      ),
+      background: Type.Optional(Type.Boolean({ description: "Let a Fusion handoff run independently." })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const manager = await getManager();
-      const snap = await spawnPiAgent(manager, ctx, {
-        message: params.message,
-        taskName: params.task_name,
-        cwd: params.cwd,
-        model: params.model,
-        thinking: params.thinking,
-        readonly: params.readonly,
-        agentType: params.agent_type,
-        persona: params.persona,
-        capability: params.capability,
-        isolation: params.isolation,
-        forkTurns: params.fork_turns,
-        resumeFrom: params.resume_from,
-      });
+      const config = controls.config(ctx);
+      const automatic =
+        config.fusion &&
+        params.agent_type === "sidekick" &&
+        !params.resume_from &&
+        !params.cwd &&
+        (!params.fork_turns || params.fork_turns === "none") &&
+        !params.persona &&
+        !params.model &&
+        !params.thinking &&
+        !params.capability &&
+        !params.readonly &&
+        params.isolation !== "worktree" &&
+        config.profiles.sidekick?.isolation !== "worktree";
+      if (!automatic && (params.workstream !== undefined || params.background !== undefined)) {
+        throw new Error(
+          "workstream and background require a Fusion sidekick without context, worktree, or policy overrides.",
+        );
+      }
+      if (automatic && !params.workstream && !params.background && samePair(ctx, config, pi.getThinkingLevel())) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "No child started: the sidekick uses the lead model and effort. Work directly unless an independent context is needed.",
+            },
+          ],
+          details: { direct: true },
+        };
+      }
+      const start = (resumeFrom = params.resume_from) =>
+        spawnPiAgent(manager, ctx, {
+          message: params.message,
+          taskName: params.task_name,
+          cwd: params.cwd,
+          model: params.model,
+          thinking: params.thinking,
+          readonly: params.readonly,
+          agentType: params.agent_type,
+          persona: params.persona,
+          capability: params.capability,
+          isolation: params.isolation,
+          forkTurns: params.fork_turns,
+          resumeFrom,
+        });
+      const { snap, reused } = automatic
+        ? await handoffs.dispatch(
+            ctx,
+            manager,
+            config,
+            params.workstream?.trim() || "default",
+            params.message,
+            !!params.background,
+            latestRecord,
+            start,
+          )
+        : { snap: await start(), reused: !!params.resume_from };
+      if (automatic && reused) persistSnapshot(snap);
 
       return {
         content: [
@@ -740,7 +823,8 @@ export default function (pi: ExtensionAPI) {
               agentType: snap.meta.agentType,
               capability: snap.meta.capability,
               isolation: snap.meta.isolation,
-              resumed: !!params.resume_from,
+              resumed: reused,
+              held: automatic && !params.background,
             }),
           },
         ],
@@ -754,7 +838,7 @@ export default function (pi: ExtensionAPI) {
           capability: snap.meta.capability,
           isolation: snap.meta.isolation,
           worktree: snap.meta.worktree,
-          resumedFrom: params.resume_from,
+          resumedFrom: reused ? snap.id : undefined,
         },
       };
     },
@@ -773,7 +857,9 @@ export default function (pi: ExtensionAPI) {
     renderResult(result, { expanded, isPartial }, theme) {
       if (isPartial) return new Text(theme.fg("warning", "Starting subagent…"), 0, 0);
       const details = result.details as
-        { id?: string; title?: string; model?: string; capability?: string; isolation?: string } | undefined;
+        | { id?: string; title?: string; model?: string; capability?: string; isolation?: string; direct?: boolean }
+        | undefined;
+      if (details?.direct) return new Text(theme.fg("muted", "Same model and effort · working directly"), 0, 0);
       return new Text(
         toolResultCard(
           result,
@@ -877,6 +963,7 @@ export default function (pi: ExtensionAPI) {
             id: snap.id,
             title: snap.title,
             status: snap.status,
+            outcome: workOutcome(snap.status, snap.finalText),
           })),
           pending: pending.map((snap) => snap.id),
         }),
@@ -897,9 +984,11 @@ export default function (pi: ExtensionAPI) {
     renderResult(result, { expanded, isPartial }, theme) {
       if (isPartial) return new Text(theme.fg("warning", "Collecting subagent results…"), 0, 0);
       const details = result.details as
-        { results?: Array<{ status?: string }>; pending?: string[]; pendingQuestions?: string[] } | undefined;
+        | { results?: Array<{ status?: string; outcome?: string }>; pending?: string[]; pendingQuestions?: string[] }
+        | undefined;
       const results = details?.results ?? [];
-      const failed = results.filter((item) => item.status === "error").length;
+      const failed = results.filter((item) => item.status === "error" || item.outcome === "checks failed").length;
+      const blocked = results.filter((item) => item.outcome === "blocked").length;
       const pending = details?.pending?.length ?? 0;
       const questions = details?.pendingQuestions?.length ?? 0;
       return new Text(
@@ -907,9 +996,9 @@ export default function (pi: ExtensionAPI) {
           result,
           expanded,
           theme,
-          failed ? "error" : questions ? "warning" : pending ? "active" : "success",
+          failed ? "error" : questions || blocked ? "warning" : pending ? "active" : "muted",
           "subagents",
-          `${results.length} result${results.length === 1 ? "" : "s"} · ${pending} running${questions ? ` · ${questions} need guidance` : ""}`,
+          `${results.length} result${results.length === 1 ? "" : "s"} · ${pending} running${blocked ? ` · ${blocked} blocked` : ""}${questions ? ` · ${questions} need guidance` : ""}`,
         ),
         0,
         0,
@@ -1020,22 +1109,25 @@ export default function (pi: ExtensionAPI) {
 
       return {
         content: [{ type: "text", text }],
-        details: { id: snap.id, status: snap.status, turns: snap.turns },
+        details: {
+          id: snap.id,
+          status: snap.status,
+          turns: snap.turns,
+          outcome: workOutcome(snap.status, snap.finalText),
+        },
       };
     },
     renderCall(args, theme) {
       return new Text(toolCallCard(theme, "subagent inspect", args.id), 0, 0);
     },
     renderResult(result, { expanded }, theme) {
-      const details = result.details as { id?: string; status?: string; turns?: number } | undefined;
+      const details = result.details as { id?: string; status?: string; turns?: number; outcome?: string } | undefined;
       const state =
         details?.status === "error"
           ? "error"
           : details?.status === "running"
             ? "active"
-            : details?.status === "cancelled"
-              ? "muted"
-              : "success";
+            : outcomeColor(details?.outcome);
       return new Text(
         toolResultCard(
           result,
@@ -1043,7 +1135,7 @@ export default function (pi: ExtensionAPI) {
           theme,
           state,
           details?.id ?? "subagent",
-          `${details?.status ?? "unknown"} · ${details?.turns ?? 0} turns`,
+          `${details?.outcome ?? details?.status ?? "unknown"} · ${details?.turns ?? 0} turns`,
         ),
         0,
         0,
@@ -1059,7 +1151,7 @@ export default function (pi: ExtensionAPI) {
     description: "List available subagent profiles, personas, capability defaults, and the active concurrency limit.",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-      const config = loadSubagentConfig(ctx.cwd, ctx.isProjectTrusted());
+      const config = controls.config(ctx);
       const profileLines = Object.entries(config.profiles).map(
         ([name, profile]) =>
           `profile ${name}: ${profile.description ?? "no description"}; capability=${profile.capability ?? "all"}; isolation=${profile.isolation ?? "none"}${profile.tier ? `; tier=${profile.tier}` : ""}`,
@@ -1179,6 +1271,8 @@ export default function (pi: ExtensionAPI) {
       const snap = manager.view.get(params.id);
       if (!snap) throw new Error(`Unknown Pi subagent id "${params.id}".`);
       await manager.send(params.id, params.message);
+      persistSnapshot(manager.view.get(params.id)!);
+      handoffs.hold(params.id);
       return {
         content: [{ type: "text", text: `Sent message to ${params.id} "${snap.title}".` }],
         details: { id: params.id, status: manager.view.get(params.id)?.status },
@@ -1312,6 +1406,8 @@ export default function (pi: ExtensionAPI) {
       const pending = pendingQuestions.get(id);
       if (!pending) throw new Error(`Unknown or already answered question id "${id}".`);
       pendingQuestions.delete(id);
+      if (![...pendingQuestions.values()].some((q) => q.senderId === pending.senderId))
+        handoffs.answered(pending.senderId);
       pending.resolve(params.reply);
       return {
         content: [{ type: "text", text: `Replied to Pi subagent "${pending.title}".` }],
@@ -1373,7 +1469,7 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const manager = await getManager();
-      const config = loadSubagentConfig(ctx.cwd, ctx.isProjectTrusted());
+      const config = controls.config(ctx);
       if (params.tasks.length > config.maxConcurrent) {
         throw new Error(`Requested ${params.tasks.length} tasks, but maxConcurrent is ${config.maxConcurrent}.`);
       }
@@ -1471,16 +1567,17 @@ export default function (pi: ExtensionAPI) {
       id?: string;
       title?: string;
       status?: string;
+      outcome?: string;
     };
     const failed = details.status === "error";
     const cancelled = details.status === "cancelled";
-    const icon = failed ? theme.fg("error", "x") : cancelled ? theme.fg("muted", "■") : theme.fg("success", "■");
+    const icon = failed ? theme.fg("error", "x") : theme.fg(cancelled ? "muted" : outcomeColor(details.outcome), "■");
     const header =
       `${icon} ` +
       theme.fg("accent", theme.bold(`subagent ${oneLine(details.id ?? "?")}`)) +
       theme.fg(
         "muted",
-        ` · ${oneLine(details.title ?? "")} · ${failed ? "failed" : cancelled ? "cancelled" : "finished"}`,
+        ` · ${oneLine(details.title ?? "")} · ${failed ? "failed" : cancelled ? "cancelled" : (details.outcome ?? "finished")}`,
       );
 
     const content = typeof message.content === "string" ? message.content : "";
@@ -1597,6 +1694,7 @@ export default function (pi: ExtensionAPI) {
         if (edited === undefined) return;
         try {
           saveConfigDocument(scope, ctx.cwd, edited);
+          controls.refresh(ctx);
           ctx.ui.notify(`Saved ${scope} subagent configuration`, "info");
         } catch (error) {
           ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
@@ -1605,9 +1703,9 @@ export default function (pi: ExtensionAPI) {
       }
       if (action === "fusion" || action.startsWith("fusion ")) {
         const value = action.slice("fusion".length).trim();
-        const enabled = () => loadSubagentConfig(ctx.cwd, ctx.isProjectTrusted()).fusion;
+        const enabled = () => controls.config(ctx).fusion;
         if (!value) {
-          ctx.ui.notify(`Fusion mode is ${enabled() ? "on" : "off"}. Use /subagents fusion on or off.`, "info");
+          ctx.ui.notify(controls.summary(ctx), "info");
           return;
         }
         if (value !== "on" && value !== "off") {
@@ -1618,11 +1716,12 @@ export default function (pi: ExtensionAPI) {
           const document = JSON.parse(loadConfigDocument("global", ctx.cwd)) as Record<string, unknown>;
           document.fusion = value === "on";
           saveConfigDocument("global", ctx.cwd, JSON.stringify(document));
+          controls.refresh(ctx);
           const overridden = enabled() !== (value === "on");
           ctx.ui.notify(
             overridden
-              ? `Saved fusion ${value} globally, but this project's .pi/subagents.json overrides it`
-              : `Fusion mode ${value}; it applies from your next message`,
+              ? `Saved fusion ${value} globally, but this project or session overrides it`
+              : `Saved Fusion ${value} globally; applies from your next message.\n${controls.summary(ctx)}`,
             overridden ? "warning" : "info",
           );
         } catch (error) {
@@ -1636,7 +1735,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       if (action === "profiles") {
-        const config = loadSubagentConfig(ctx.cwd, ctx.isProjectTrusted());
+        const config = controls.config(ctx);
         const entries = [
           {
             label: `fusion: ${config.fusion ? "on" : "off"} · tiers`,

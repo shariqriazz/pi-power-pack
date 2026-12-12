@@ -98,7 +98,7 @@ export function settlementDelivery(pi: ExtensionAPI): DeliverSettlement {
   pi.on("agent_before_settle", async (event, ctx) => {
     const active = coordinator;
     if (!active || active.shuttingDown || event.outcome === "aborted") return;
-    const signal = (event as { signal?: AbortSignal }).signal;
+    const signal = (event as { signal?: AbortSignal }).signal ?? ctx.signal;
     while (active.holds.size > 0 && !active.shuttingDown) {
       const now = Date.now();
       for (const [key, entry] of active.holds) {

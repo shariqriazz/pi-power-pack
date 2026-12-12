@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.12.0] - 2026-12-12
+
+- Subagents: use `/fusion` for session-only delegation, model and effort selection, and branch usage. A project file alone no longer enables Fusion. For a persistent default, use `/subagents fusion on`.
+- Fusion reuses a sidekick for related work, waits for dependent results without blocking questions, and pauses repeated failures for review. Result cards distinguish reported failures and blockers from normal completion.
+
 ## [0.11.6] - 2026-12-09
 
 - Subagents: removed the `effect` 4.0.0 runtime dependency in favor of a plain TypeScript manager and buffered event channel, deleting `src/runtime.ts`; added `set_session_name`, `responseModel` lookup, and 3-minute per-tool timeouts to the process runtime for parity with in-process children, plus dual-runtime parity tests.

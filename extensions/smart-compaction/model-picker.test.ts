@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Key } from "@earendil-works/pi-tui";
-import { buildModelPickerItems, ModelPickerComponent, type ModelPickerItem } from "./model-picker.ts";
+import { buildModelPickerItems, ModelPickerComponent, type ModelPickerItem } from "../shared/model-picker.ts";
 
 const dummyTheme = {
   fg: (_name: string, text: string) => text,

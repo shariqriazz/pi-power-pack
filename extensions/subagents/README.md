@@ -1,6 +1,6 @@
 # Pi subagents
 
-Pi-only child agents with an Effect-managed lifecycle, persistent child sessions, configurable profiles, context forks, resumable runs, optional worktree isolation, and a live dashboard.
+Pi-only child agents with persistent child sessions, configurable profiles, context forks, resumable runs, optional worktree isolation, and a live dashboard.
 
 ## Topology
 
@@ -21,7 +21,7 @@ Only the main Pi session starts subagents. Children can list and message existin
 
 All parent tools use `model-only` exposure, so codemode scripts cannot call them.
 
-The tool guidance tells the model to delegate only when the user asks for delegation or parallel work.
+The lead delegates only on request. Enabling Fusion is a standing request for in-scope delegation while the mode is active.
 
 Children receive `message_parent`, `ask_parent`, `list_peers`, and `message_peer`. `list_peers` lists the other agents, not the caller, and a child cannot message itself. Peer messages go through the main session's manager and can steer a running child or continue an idle one.
 
@@ -93,7 +93,22 @@ Project configuration is ignored for untrusted projects. `maxConcurrent` is boun
 
 ## Fusion mode
 
-Fusion mode is optional and off by default. When it is on, the main session acts as the lead and delegates without being asked: one persistent `sidekick` per workstream implements decided work, and light profiles take routine edits and checks. The lead keeps intent, planning, architecture, security, and final review. Turn it on with `/subagents fusion on`, or set `"fusion": true` in either configuration file; a trusted project's setting wins over the global one.
+Fusion is off by default. Open `/fusion` in Pi to see the pairing or choose models. Enabling it asks the lead to delegate within your request using the configured roles. You can still ask it to work solo. The lead keeps planning, architecture, diagnosis, security decisions, integration and final review.
+
+- `/fusion on` and `/fusion off` override the default for this session. `/fusion reset` clears session overrides. Reloading or switching sessions also clears them.
+- `/fusion medium` and `/fusion light` choose a tier's model and thinking effort for this session. They do not enable delegation. Choose the lead with Pi's `/model`. Check the effective pairing with `/fusion status`.
+- `/fusion usage` shows lead, sidekick and other child tokens and recorded costs on this branch. It includes earlier work outside Fusion. Missing prices are marked unavailable. Child usage appears when a run settles.
+- `/subagents fusion on` or `off` saves a global default in the user's `subagents.json`. A trusted project's `"fusion": false` can turn that default off. A project file alone cannot authorize delegation. The session choice takes precedence.
+
+### Handoffs
+
+A plain `spawn_agent` with `agent_type: "sidekick"` reuses the current session's implementer for the workspace. A follow-up steers it while running, continues it when idle, or reopens its saved session. Use `workstream` to name a separate thread. Changes to model or policy start a fresh thread after existing work finishes. If the lead and sidekick have the same model and effort, the default request returns to the lead for direct execution. A named thread or background request can still use an independent context.
+
+The tool returns immediately. For dependent work, Pi keeps the run open at settlement until the child finishes or asks a question. Input, cancellation, session changes or the 30-minute wait ceiling can release the wait without implying the child finished. Use `background: true` for independent work. Batches, worktrees, explicit resumes and calls with model, policy or context overrides use normal background dispatch and explicit IDs.
+
+Sidekicks implement and run narrow checks together. They ask the lead about changed assumptions. Sidekicks and workers also pause between turns after a repeated failing shell command, three identical read-only turns, or `fusionReviewTurns` tool-using turns (default 40, configurable from 1 to 1000). The lead answers through `reply_question`. New user input gives the lead context about active writers. A request to redirect work is not a rollback of completed edits.
+
+A normal child stop does not prove success. The dashboard and result card distinguish a reported pass, failure, blocker or change ready for review using the first `RESULT:` line. The lead still checks the evidence.
 
 Fusion adds these profiles and tiers:
 
@@ -126,7 +141,7 @@ Only the lead sees the Fusion guideline and the `fusion` skill; children keep th
 
 New children start without parent context. `fork_turns` can be `all` or a positive number of recent user turns; the fork keeps user messages and final assistant text and drops thinking, tool calls, and tool results.
 
-Every child has a persistent Pi session file. `resume_from` continues a finished or cancelled child with its transcript, tool state, and id, including after a parent reload or restart. An archived child resumes with its stored profile, persona, capability, and worktree unless the call overrides them, and takes its model and thinking level from that profile, its tier, or the call. A child still loaded in this session keeps its settings, so a resume call that passes different ones is rejected. A run interrupted by cancellation or reload is recorded as `cancelled`, not as a failure.
+Every child has a persistent Pi session file. `resume_from` continues a finished or cancelled child with its transcript, tool state, and id, including after a parent reload or restart. An archived child resumes with its stored profile, persona, capability, and worktree unless the call overrides them, and keeps its stored model when available unless the call selects another one. Otherwise the profile, tier and inherited model apply. Thinking effort follows the call, profile, tier and inherited effort. A child still loaded in this session keeps its settings, so a resume call that passes different ones is rejected. A run interrupted by cancellation or reload is recorded as `cancelled`, not as a failure.
 
 A child running in another Pi process cannot be resumed, and its worktree cannot be changed, until that process finishes or exits; a crashed owner is detected and its child becomes resumable.
 
@@ -149,7 +164,8 @@ Lifecycle tools render as compact cards with expandable detail. Running children
 
 ## Layout
 
-- `src/manager.ts`: Effect service, lifecycle, snapshots, cancellation, and retention
+- `src/manager.ts`: lifecycle, snapshots, cancellation, and retention
+- `src/fusion.ts`, `src/handoff.ts` and `src/ui/fusion.ts`: role instructions, review checkpoints, handoff reuse and session controls
 - `src/backends/pi.ts`: in-process Pi child sessions, capability filtering, shared event translation, context seeding, resume, and the parent bridge
 - `src/backends/pi-process.ts`: process-runtime children over Pi's RPC protocol
 - `src/child-bridge.ts`: the extension loaded into process-runtime children for capability enforcement and the parent bridge

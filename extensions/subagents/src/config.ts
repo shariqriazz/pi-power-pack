@@ -61,6 +61,8 @@ export interface SubagentConfig {
   maxConcurrent: number;
   /** Adds the Fusion profiles and lets the main session delegate without being asked. */
   fusion: boolean;
+  /** Maximum tool-using turns before a Fusion implementer checks in. */
+  fusionReviewTurns?: number;
   tiers: Partial<Record<Tier, TierSetting>>;
   profiles: Record<string, AgentProfile>;
   personas: Record<string, PersonaProfile>;
@@ -187,6 +189,7 @@ function mergeConfig(base: SubagentConfig, raw: Record<string, unknown> | undefi
   return {
     maxConcurrent: boundedInt(raw.maxConcurrent, base.maxConcurrent, 1, 50),
     fusion: typeof raw.fusion === "boolean" ? raw.fusion : base.fusion,
+    fusionReviewTurns: boundedInt(raw.fusionReviewTurns, base.fusionReviewTurns ?? 40, 1, 1000),
     tiers: parseTiers(base.tiers, raw.tiers),
     profiles,
     personas,
@@ -271,6 +274,14 @@ export function saveConfigDocument(scope: ConfigScope, cwd: string, text: string
   if (raw.fusion !== undefined && typeof raw.fusion !== "boolean") {
     throw new Error("fusion must be true or false.");
   }
+  if (
+    raw.fusionReviewTurns !== undefined &&
+    (!Number.isInteger(raw.fusionReviewTurns) ||
+      Number(raw.fusionReviewTurns) < 1 ||
+      Number(raw.fusionReviewTurns) > 1000)
+  ) {
+    throw new Error("fusionReviewTurns must be an integer from 1 to 1000.");
+  }
   if (raw.tiers !== undefined) {
     if (!isRecord(raw.tiers)) throw new Error("tiers must be an object keyed by light, medium, or heavy.");
     for (const [tier, value] of Object.entries(raw.tiers)) {
@@ -311,14 +322,16 @@ export function saveConfigDocument(scope: ConfigScope, cwd: string, text: string
 export function loadSubagentConfig(
   cwd: string,
   projectTrusted: boolean,
-  options: { resumable?: boolean } = {},
+  options: { resumable?: boolean; fusion?: boolean; tiers?: SubagentConfig["tiers"] } = {},
 ): SubagentConfig {
   const global = readJson(subagentConfigPath("global", cwd));
   const project = projectTrusted ? readJson(subagentConfigPath("project", cwd)) : undefined;
-  // Fusion profiles sit under user documents so either file can tune them.
-  const fusion = [project?.fusion, global?.fusion].find((value) => typeof value === "boolean") ?? DEFAULT_CONFIG.fusion;
+  // A checkout can disable the user's default, but cannot grant delegation on their behalf.
+  const fusion = options.fusion ?? (global?.fusion === true && project?.fusion !== false);
   const base = fusion ? withFusionProfiles(DEFAULT_CONFIG) : DEFAULT_CONFIG;
   const config = mergeConfig(mergeConfig(base, global), project);
+  config.fusion = fusion;
+  if (fusion && options.tiers) config.tiers = { ...config.tiers, ...options.tiers };
   if (fusion || !options.resumable) return config;
   const profiles = { ...config.profiles };
   for (const [name, profile] of Object.entries(FUSION_PROFILES)) profiles[name] ??= profile;

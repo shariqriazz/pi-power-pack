@@ -6,7 +6,104 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import extension, { deriveBtwTitle } from "./index.ts";
 import { saveConfigDocument } from "./src/config.ts";
+import { workOutcome } from "./src/fusion.ts";
+import { fusionUsage } from "./src/ui/fusion.ts";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { piBackend } from "./src/backends/pi.ts";
+import { makeStubBackend } from "./test-support/stub.ts";
 import { SUBAGENT_SPAWN_PROMPT_GUIDELINES } from "./src/prompt.ts";
+
+test("dependent Fusion dispatch reuses the sidekick and releases a held parent on a question", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-fusion-handoff-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = cwd;
+  const hooks = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const tools = new Map<string, any>();
+  const sessionManager = SessionManager.inMemory(cwd);
+  const ctx = { cwd, isProjectTrusted: () => false, hasPendingMessages: () => false, sessionManager };
+  const stub = makeStubBackend({
+    backend: "pi",
+    defaultModelLabel: "test/child",
+    contextWindow: 2048,
+    toolName: "bash",
+    cadenceMs: 5,
+  });
+  let ask: ((question: string) => Promise<string>) | undefined;
+  const spawn = t.mock.method(piBackend, "spawn", async (task: Parameters<typeof piBackend.spawn>[0]) => {
+    ask = task.parent.bridge?.ask;
+    const child = await stub.spawn(task);
+    const meta = child.meta;
+    child.meta = () => ({ ...meta(), agentType: task.agentType, capability: task.capability });
+    return child;
+  });
+  extension({
+    on(name: string, handler: any) {
+      hooks.set(name, [...(hooks.get(name) ?? []), handler]);
+    },
+    registerTool(tool: any) {
+      tools.set(tool.name, tool);
+    },
+    registerCommand() {},
+    registerMessageRenderer() {},
+    registerEntryRenderer() {},
+    appendEntry(customType: string, data: unknown) {
+      sessionManager.appendCustomEntry(customType, data);
+    },
+    sendMessage() {},
+    getThinkingLevel: () => "high",
+  } as never);
+  try {
+    saveConfigDocument("global", cwd, JSON.stringify({ fusion: true, tiers: { medium: { model: "test/child" } } }));
+    for (const fn of hooks.get("session_start")!) await fn({}, ctx);
+    for (const fn of hooks.get("agent_start")!) await fn({}, ctx);
+    const first = await tools
+      .get("spawn_agent")
+      .execute("1", { agent_type: "sidekick", message: "Build" }, undefined, undefined, ctx);
+    const question = ask!("Which interface?");
+    const settle = hooks.get("agent_before_settle")![0];
+    assert.equal(await settle({ entries: [], outcome: "completed" }, ctx), undefined);
+    await tools.get("reply_question").execute("2", { reply: "Use v2" });
+    assert.equal(await question, "Use v2");
+    const result = await settle({ entries: [], outcome: "completed" }, ctx);
+    assert.equal(result.continue, true);
+    assert.equal(result.entries[0].details.id, first.details.id);
+    const next = await tools
+      .get("spawn_agent")
+      .execute("3", { agent_type: "sidekick", message: "Correct v2" }, undefined, undefined, ctx);
+    assert.equal(first.details.id, next.details.id);
+    assert.equal(spawn.mock.callCount(), 1);
+    const corrected = await settle({ entries: [], outcome: "completed" }, ctx);
+    assert.match(corrected.entries[0].content, /Correct v2/);
+    assert.doesNotMatch(corrected.entries[0].content, /subagent_instructions/);
+    const direct = await tools
+      .get("spawn_agent")
+      .execute("4", { agent_type: "sidekick", message: "Solo" }, undefined, undefined, {
+        ...ctx,
+        model: { provider: "test", id: "child" },
+      });
+    assert.equal(direct.details.direct, true);
+    assert.equal(spawn.mock.callCount(), 1);
+    const independent = await tools
+      .get("spawn_agent")
+      .execute(
+        "5",
+        { agent_type: "sidekick", message: "Other", workstream: "independent", background: true },
+        undefined,
+        undefined,
+        ctx,
+      );
+    assert.notEqual(independent.details.id, first.details.id);
+    assert.equal(await settle({ entries: [], outcome: "completed" }, ctx), undefined);
+    const active = hooks.get("context")![0]({ messages: [{ role: "user", content: "Stop" }] }, ctx);
+    assert.ok(active.messages.at(-1).content.includes(independent.details.id));
+    await tools.get("close_agent").execute("6", { ids: [independent.details.id] });
+  } finally {
+    for (const fn of hooks.get("session_shutdown") ?? []) await fn({}, ctx);
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
 
 test("derives compact Unicode-safe titles for by-the-way questions", () => {
   assert.equal(deriveBtwTitle("  Why is this failing?\nMore detail"), "Why is this failing?");
@@ -60,7 +157,7 @@ test("registers one Pi-only canonical API and the takeover dashboard", () => {
       "task",
     ],
   );
-  assert.deepEqual(commands, ["btw", "subagents"]);
+  assert.deepEqual(commands, ["fusion", "btw", "subagents"]);
   for (const tool of tools.values()) {
     assert.equal(tool.exposure, "model-only", `${tool.name} should stay declared to the model`);
     assert.equal(typeof tool.renderCall, "function", `${tool.name} should render a compact call card`);
@@ -101,7 +198,29 @@ test("registers one Pi-only canonical API and the takeover dashboard", () => {
   }
 });
 
-test("fusion mode swaps the lead's delegation rule and shows the fusion skill only to the lead", () => {
+test("result headers separate successful execution from the reported outcome", () => {
+  assert.equal(workOutcome("done", "RESULT: FAIL (lint)\nerror"), "checks failed");
+  assert.equal(workOutcome("done", "RESULT: BLOCKED (missing data)"), "blocked");
+  assert.equal(workOutcome("done", "RESULT: COMPLETE"), "ready for review");
+  assert.equal(workOutcome("done", "RESULT: PASS"), "checks passed");
+  assert.equal(workOutcome("cancelled", "RESULT: PASS"), undefined);
+  assert.equal(workOutcome("done", "example:\nRESULT: PASS"), undefined);
+});
+
+test("Fusion usage separates the lead and children and does not invent missing prices", () => {
+  const result = fusionUsage([
+    { type: "message", message: { role: "assistant", usage: { totalTokens: 120, cost: { total: 0.12 } } } },
+    { type: "usage", kind: "subagent", note: "sa-1 fix", usage: { totalTokens: 80, cost: { total: 0.04 } } },
+    { type: "custom", customType: "pi-subagent-record", data: { id: "sa-1", agentType: "sidekick" } },
+    { type: "usage", kind: "subagent", note: "sa-2 review", usage: { totalTokens: 12, cost: { total: 0 } } },
+  ] as never);
+  assert.equal(
+    result,
+    "Lead: 120 tokens · $0.1200\nSidekick: 80 tokens · $0.0400\nOther children: 12 tokens · cost unavailable",
+  );
+});
+
+test("fusion mode swaps the lead's delegation rule and shows the fusion skill only to the lead", async () => {
   const handlers = new Map<string, (event: any, ctx: any) => any>();
   const fakePi = {
     events: {
@@ -111,7 +230,9 @@ test("fusion mode swaps the lead's delegation rule and shows the fusion skill on
       emit() {},
     },
     registerTool() {},
-    registerCommand() {},
+    registerCommand(name: string, command: any) {
+      handlers.set("/" + name, command.handler);
+    },
     registerMessageRenderer() {},
     registerEntryRenderer() {},
     on(name: string, handler: any) {
@@ -150,20 +271,30 @@ test("fusion mode swaps the lead's delegation rule and shows the fusion skill on
     assert.match(off.guidelines, /only when the user asks to delegate/);
     assert.deepEqual(off.skills, ["other"]);
 
+    const command = handlers.get("/fusion")!;
+    const ctx = { cwd, mode: "tui", hasUI: true, isProjectTrusted: () => false, ui: { notify() {}, setStatus() {} } };
+    await command("on", ctx);
+    assert.deepEqual(run(["spawn_agent"]).skills, ["fusion", "other"]);
+    await command("reset", ctx);
+    assert.deepEqual(run(["spawn_agent"]).skills, ["other"]);
     saveConfigDocument("global", cwd, JSON.stringify({ fusion: true }));
+    await command("off", ctx);
+    assert.deepEqual(run(["spawn_agent"]).skills, ["other"]);
+    await command("reset", ctx);
     const lead = run(["read", "spawn_agent"]);
-    assert.match(lead.guidelines, /Fusion mode is on, so delegate without being asked/);
+    assert.match(lead.guidelines, /explicit request to delegate/);
     assert.match(
       lead.guidelines,
       /results you report or act on; a feature that computes metrics is still a sidekick build/,
     );
-    assert.match(lead.guidelines, /self-contained .*hand it to the sidekick/);
+    assert.match(lead.guidelines, /settled implementation and its narrow checks.*agent_type sidekick/);
     assert.match(lead.guidelines, /wrong result looks plausible.*you draw and check the conclusions/);
     assert.doesNotMatch(lead.guidelines, /only when the user asks to delegate/);
     assert.match(lead.guidelines, /instead of polling wait_agent/);
     assert.deepEqual(lead.skills, ["fusion", "other"]);
 
     assert.deepEqual(run(["read", "bash"]).skills, ["other"]);
+    assert.match(lead.guidelines, /Respect solo requests, read-only limits/);
   } finally {
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previous;

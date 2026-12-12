@@ -33,6 +33,7 @@ export function buildSubagentSpawnResult(options: {
   capability?: string;
   isolation?: string;
   resumed?: boolean;
+  held?: boolean;
 }) {
   const attributes = [
     options.modelLabel,
@@ -44,7 +45,9 @@ export function buildSubagentSpawnResult(options: {
   ].filter(Boolean);
   return (
     `Started Pi subagent ${options.id} "${options.title}" (${attributes.join(", ")}).\n` +
-    "Its result will arrive as a message that starts your next turn; continue other work or end this turn."
+    (options.held
+      ? "Dependent handoff: end this turn without a waiting message. The run continues on a question or result."
+      : "Its result will arrive as a message that starts your next turn; continue other work or end this turn.")
   );
 }
 
