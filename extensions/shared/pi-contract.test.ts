@@ -90,6 +90,15 @@ async function withSession(
 test("Fusion pauses after repeated shell failure and delivers the lead decision before more work", async () => {
   const questions: string[] = [];
   const checkpoint: InlineExtension = (pi: ExtensionAPI) => {
+    pi.registerTool({
+      name: "edit",
+      label: "Test edit",
+      description: "Simulate a successful fix attempt",
+      parameters: Type.Object({}),
+      async execute() {
+        return { content: [{ type: "text", text: "Applied" }], details: {} };
+      },
+    });
     installFusionReview(pi, 40, async (question) => {
       questions.push(question);
       return "Use the supported API";
@@ -118,6 +127,25 @@ test("Fusion pauses after repeated shell failure and delivers the lead decision 
     assert.equal(questions.length, 1);
     assert.match(questions[0], /Repeated shell failure: check/);
     assert.ok(received);
+
+    // A failed reproduction followed by two fix attempts should escalate only after the retry.
+    questions.length = 0;
+    let afterFirstFix = -1;
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("bash", { command: "check" })]),
+      fauxAssistantMessage([fauxToolCall("edit", {})]),
+      fauxAssistantMessage([fauxToolCall("bash", { command: "check" })]),
+      () => {
+        afterFirstFix = questions.length;
+        return fauxAssistantMessage([fauxToolCall("edit", {})]);
+      },
+      fauxAssistantMessage([fauxToolCall("bash", { command: "check" })]),
+      fauxAssistantMessage("RESULT: BLOCKED (still failing)"),
+    ]);
+    await session.prompt("Reproduce and fix.");
+    assert.equal(afterFirstFix, 0);
+    assert.equal(questions.length, 1);
+    assert.match(questions[0], /Repeated shell failure: check/);
   });
 });
 

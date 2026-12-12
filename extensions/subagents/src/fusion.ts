@@ -109,6 +109,7 @@ export function installFusionReview(
 ) {
   let turns = 0;
   const failed = new Set<string>();
+  let edited = false;
   let reason: string | undefined;
   let lastRead = "";
   let repeats = 0;
@@ -118,9 +119,18 @@ export function installFusionReview(
     reason = undefined;
     failed.clear();
   };
-  pi.on("before_agent_start", reset);
+  pi.on("before_agent_start", () => {
+    edited = false;
+    reset();
+  });
   pi.on("tool_result", (event) => {
     if (event.toolName === "ask_parent" && !event.isError) return reset();
+    // Failures before the first successful edit are reproductions, not failed fixes.
+    // Only clear once: the retry itself will often include another edit.
+    if (!edited && !event.isError && (event.toolName === "edit" || event.toolName === "write")) {
+      edited = true;
+      failed.clear();
+    }
     if (event.toolName !== "bash" && event.toolName !== "powershell") return;
     const command = event.input.command;
     if (typeof command !== "string") return;

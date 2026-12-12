@@ -7,7 +7,7 @@
  */
 
 import type { Message, Model, Usage } from "@earendil-works/pi-ai";
-import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import type { ModelRegistry, SessionManager } from "@earendil-works/pi-coding-agent";
 
 import type { CapabilityMode, ChildSessionOptions, IsolationMode } from "./config.ts";
 import type { WorktreeInfo } from "./worktree.ts";
@@ -74,7 +74,7 @@ export interface SpawnTask {
   readonly concurrencyGroup?: string;
   readonly worktree?: WorktreeInfo;
   /** Existing child session to continue with a new prompt. */
-  readonly resumeSessionFile?: string;
+  readonly resumeSession?: SessionManager;
   /** Preserve a logical id when restoring a child from the persistent catalog. */
   readonly preferredId?: string;
   readonly parent: ParentContext;

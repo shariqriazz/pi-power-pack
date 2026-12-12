@@ -15,6 +15,7 @@ import {
   DEFAULT_MAX_LINES,
   formatSize,
   getMarkdownTheme,
+  SessionManager,
   sessionEntryToContextMessages,
   truncateHead,
 } from "@earendil-works/pi-coding-agent";
@@ -466,6 +467,10 @@ export default function (pi: ExtensionAPI) {
     };
     try {
       const preferredId = resumeSessionFile ? options.resumeFrom! : allocateSubagentId();
+      // Keep the child in its original session directory when the lead resumes elsewhere.
+      const resumeSession = resumeSessionFile
+        ? SessionManager.open(resumeSessionFile, path.dirname(resumeSessionFile), cwd)
+        : undefined;
       const inheritedMessages =
         forkTurns === undefined
           ? []
@@ -476,7 +481,7 @@ export default function (pi: ExtensionAPI) {
       return {
         cleanup,
         task: {
-          prompt: buildTaskPrompt(options.message, profile.instructions, profile.persona),
+          prompt: buildTaskPrompt(options.message, profile.instructions, profile.persona, resumeSession),
           title,
           origin: options.origin ?? "model",
           cwd,
@@ -493,7 +498,7 @@ export default function (pi: ExtensionAPI) {
               ? (config.fusionReviewTurns ?? 40)
               : undefined,
           worktree,
-          resumeSessionFile,
+          resumeSession,
           preferredId,
           parent: {
             parentCwd: ctx.cwd,
@@ -771,17 +776,6 @@ export default function (pi: ExtensionAPI) {
           "workstream and background require a Fusion sidekick without context, worktree, or policy overrides.",
         );
       }
-      if (automatic && !params.workstream && !params.background && samePair(ctx, config, pi.getThinkingLevel())) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: "No child started: the sidekick uses the lead model and effort. Work directly unless an independent context is needed.",
-            },
-          ],
-          details: { direct: true },
-        };
-      }
       const start = (resumeFrom = params.resume_from) =>
         spawnPiAgent(manager, ctx, {
           message: params.message,
@@ -797,18 +791,33 @@ export default function (pi: ExtensionAPI) {
           forkTurns: params.fork_turns,
           resumeFrom,
         });
-      const { snap, reused } = automatic
+      const dispatched = automatic
         ? await handoffs.dispatch(
             ctx,
             manager,
             config,
             params.workstream?.trim() || "default",
             params.message,
-            !!params.background,
+            {
+              background: !!params.background,
+              preferDirect: !params.workstream && !params.background && samePair(ctx, config, pi.getThinkingLevel()),
+            },
             latestRecord,
             start,
           )
         : { snap: await start(), reused: !!params.resume_from };
+      if (!dispatched) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "No child started: the sidekick uses the lead model and effort. Work directly unless an independent context is needed.",
+            },
+          ],
+          details: { direct: true },
+        };
+      }
+      const { snap, reused } = dispatched;
       if (automatic && reused) persistSnapshot(snap);
 
       return {

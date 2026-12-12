@@ -1,4 +1,5 @@
 import type { AssistantMessage, Message, UserMessage } from "@earendil-works/pi-ai";
+import type { SessionManager } from "@earendil-works/pi-coding-agent";
 
 export type ForkTurns = "none" | "all" | number;
 
@@ -55,8 +56,20 @@ export function forkConversation(messages: readonly unknown[], mode: ForkTurns):
   return sanitized.slice(start);
 }
 
-export function buildTaskPrompt(message: string, instructions: string, persona?: string) {
+export function buildTaskPrompt(message: string, instructions: string, persona?: string, resumed?: SessionManager) {
   if (!instructions.trim()) return message;
   const label = persona ? `Profile instructions with persona "${persona}"` : "Profile instructions";
-  return `<subagent_instructions>\n${label}:\n${instructions.trim()}\n</subagent_instructions>\n\nTask:\n${message}`;
+  const prefix = `<subagent_instructions>\n${label}:\n${instructions.trim()}\n</subagent_instructions>\n\nTask:\n`;
+  // Compare only the latest profile still visible on this branch. Compaction may have dropped it.
+  if (resumed) {
+    for (const entry of resumed.buildContextEntries().reverse()) {
+      if (entry.type !== "message" || entry.message.role !== "user") continue;
+      const content = entry.message.content;
+      const text = typeof content === "string" ? content : content.find((part) => part.type === "text")?.text;
+      if (!text?.startsWith("<subagent_instructions>\n")) continue;
+      if (text.startsWith(prefix)) return message;
+      break;
+    }
+  }
+  return prefix + message;
 }

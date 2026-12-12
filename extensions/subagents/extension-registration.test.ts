@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import extension, { deriveBtwTitle } from "./index.ts";
 import { saveConfigDocument } from "./src/config.ts";
+import { loadSubagentCatalog, upsertSubagentCatalog } from "./src/catalog.ts";
 import { workOutcome } from "./src/fusion.ts";
 import { fusionUsage } from "./src/ui/fusion.ts";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -60,6 +61,16 @@ test("dependent Fusion dispatch reuses the sidekick and releases a held parent o
       .get("spawn_agent")
       .execute("1", { agent_type: "sidekick", message: "Build" }, undefined, undefined, ctx);
     const question = ask!("Which interface?");
+    // Matching the lead during an active handoff must never authorize a second writer.
+    saveConfigDocument("global", cwd, JSON.stringify({ fusion: true }));
+    await assert.rejects(
+      tools.get("spawn_agent").execute("switch", { agent_type: "sidekick", message: "Switch" }, undefined, undefined, {
+        ...ctx,
+        model: { provider: "test", id: "lead" },
+      }),
+      /running under different settings/,
+    );
+    saveConfigDocument("global", cwd, JSON.stringify({ fusion: true, tiers: { medium: { model: "test/child" } } }));
     const settle = hooks.get("agent_before_settle")![0];
     assert.equal(await settle({ entries: [], outcome: "completed" }, ctx), undefined);
     await tools.get("reply_question").execute("2", { reply: "Use v2" });
@@ -97,6 +108,26 @@ test("dependent Fusion dispatch reuses the sidekick and releases a held parent o
     const active = hooks.get("context")![0]({ messages: [{ role: "user", content: "Stop" }] }, ctx);
     assert.ok(active.messages.at(-1).content.includes(independent.details.id));
     await tools.get("close_agent").execute("6", { ids: [independent.details.id] });
+
+    for (const fn of hooks.get("session_shutdown") ?? []) await fn({}, ctx);
+    for (const fn of hooks.get("session_start")!) await fn({}, ctx);
+    for (const fn of hooks.get("agent_start")!) await fn({}, ctx);
+    const record = loadSubagentCatalog().get(first.details.id)!;
+    const missing = { ...record, sessionFile: join(cwd, "missing.jsonl"), updatedAt: record.updatedAt + 1 };
+    upsertSubagentCatalog({ ...missing, status: "running", ownerHost: "other-host.invalid", ownerPid: 123 });
+    const followUp = { agent_type: "sidekick", message: "Follow up after restart" };
+    await assert.rejects(
+      tools.get("spawn_agent").execute("7", followUp, undefined, undefined, ctx),
+      /another Pi session/,
+    );
+    upsertSubagentCatalog({ ...missing, updatedAt: missing.updatedAt + 1 });
+    const fresh = await tools.get("spawn_agent").execute("8", followUp, undefined, undefined, ctx);
+    assert.notEqual(fresh.details.id, first.details.id);
+    assert.equal(fresh.details.resumedFrom, undefined);
+    await settle({ entries: [], outcome: "completed" }, ctx);
+    const continued = await tools.get("spawn_agent").execute("9", followUp, undefined, undefined, ctx);
+    assert.equal(continued.details.id, fresh.details.id);
+    await settle({ entries: [], outcome: "completed" }, ctx);
   } finally {
     for (const fn of hooks.get("session_shutdown") ?? []) await fn({}, ctx);
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;

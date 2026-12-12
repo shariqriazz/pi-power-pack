@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { settlementDelivery } from "../../shared/settlement-delivery.ts";
-import type { ArchivedSubagent } from "./catalog.ts";
+import { ownedByAnotherProcess, type ArchivedSubagent } from "./catalog.ts";
 import { resolveProfile, type SubagentConfig } from "./config.ts";
 import type { SubagentSnapshot } from "./domain.ts";
 import type { SubagentManagerShape } from "./manager.ts";
@@ -55,7 +56,7 @@ export function createHandoffs(pi: ExtensionAPI, deliver: ReturnType<typeof sett
     config: SubagentConfig,
     stream: string,
     message: string,
-    background: boolean,
+    options: { background: boolean; preferDirect: boolean },
     lookup: (id: string) => ArchivedSubagent | undefined,
     start: (resumeFrom?: string) => Promise<SubagentSnapshot>,
   ) {
@@ -77,15 +78,25 @@ export function createHandoffs(pi: ExtensionAPI, deliver: ReturnType<typeof sett
         .digest("hex");
       const previous = bindingFor(ctx, stream);
       const live = previous && manager.view.get(previous.id);
-      const record = previous && !live ? lookup(previous.id) : undefined;
-      if (previous && previous.policy !== policy && (live ?? record)?.status === "running") {
-        throw new Error(`Sidekick ${previous.id} is still running under different settings. Finish or stop it first.`);
+      const record = previous && lookup(previous.id);
+      if (record && ownedByAnotherProcess(record)) {
+        throw new Error(
+          `Sidekick ${record.id} is running in another Pi session. Wait for it to finish or continue there.`,
+        );
       }
       const reuse =
         previous?.policy === policy &&
         (live ?? record)?.cwd === ctx.cwd &&
         (live?.meta.agentType ?? record?.agentType) === "sidekick" &&
-        (live?.meta.capability ?? record?.capability) === profile.capability;
+        (live?.meta.capability ?? record?.capability) === profile.capability &&
+        Boolean(live || (record?.sessionFile && statSync(record.sessionFile, { throwIfNoEntry: false })?.isFile()));
+      // Even a matching model pair must not put a second writer in a busy workstream.
+      if (live?.status === "running") {
+        if (!reuse)
+          throw new Error(`Sidekick ${live.id} is still running under different settings. Finish or stop it first.`);
+      } else if (options.preferDirect) {
+        return undefined;
+      }
       let snap: SubagentSnapshot;
       if (reuse && live) {
         await manager.send(live.id, message);
@@ -101,7 +112,7 @@ export function createHandoffs(pi: ExtensionAPI, deliver: ReturnType<typeof sett
           policy,
           id: snap.id,
         });
-      if (background) {
+      if (options.background) {
         dependent.delete(snap.id);
         release(snap.id);
       } else if (snap.status === "running") {

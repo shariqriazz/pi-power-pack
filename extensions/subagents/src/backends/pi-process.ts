@@ -69,7 +69,7 @@ export function childArgs(task: SpawnTask, model: Model<any> | undefined, sessio
 
 /** Seed a new child session with the forked parent context, as the in-process runtime does. */
 function prepareSessionFile(task: SpawnTask): string | undefined {
-  if (task.resumeSessionFile) return task.resumeSessionFile;
+  if (task.resumeSession) return task.resumeSession.getSessionFile();
   const inherited = task.parent.inheritedMessages ?? [];
   if (inherited.length === 0) return undefined;
   const manager = SessionManager.create(task.cwd, undefined, { parentSession: task.parent.parentSessionFile });
@@ -193,7 +193,7 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
       isolation: task.isolation,
       worktree: task.worktree,
       concurrencyGroup: task.concurrencyGroup,
-      resumedFrom: task.resumeSessionFile,
+      resumedFrom: task.resumeSession?.getSessionFile(),
     };
   };
 

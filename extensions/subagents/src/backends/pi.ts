@@ -19,7 +19,6 @@ import type {
   ModelRegistry,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import path from "node:path";
 import { createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { EventChannel, type SubagentBackend, type SubagentSession } from "../backend.ts";
@@ -522,14 +521,12 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
       noContextFiles: task.childOptions?.contextFiles === false,
       noExtensions: task.childOptions?.extensions === false,
     });
-    const sessionManager = task.resumeSessionFile
-      ? // Pi 1.8.0: without sessionDir, /new, /fork and /clone would leave the file's folder
-        // for the cwd default; passing the file's folder keeps the child's sessions together.
-        SessionManager.open(task.resumeSessionFile, path.dirname(task.resumeSessionFile), task.cwd)
-      : SessionManager.create(task.cwd, undefined, {
-          parentSession: task.parent.parentSessionFile,
-        });
-    if (!task.resumeSessionFile) {
+    const sessionManager =
+      task.resumeSession ??
+      SessionManager.create(task.cwd, undefined, {
+        parentSession: task.parent.parentSessionFile,
+      });
+    if (!task.resumeSession) {
       for (const message of task.parent.inheritedMessages ?? []) {
         sessionManager.appendMessage(message);
       }
@@ -603,7 +600,7 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
       isolation: task.isolation,
       worktree: task.worktree,
       concurrencyGroup: task.concurrencyGroup,
-      resumedFrom: task.resumeSessionFile,
+      resumedFrom: task.resumeSession?.getSessionFile(),
     };
   };
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.12.3] - 2026-12-13
+
+- Fusion recovers from missing sidekick archives, checks for active writers before switching to direct work, and preserves the retry after a failed baseline.
+- Resuming a saved subagent skips unchanged profile instructions already in context.
+
 ## [0.12.2] - 2026-12-12
 
 - Press `c` in the terminal or subagent list, or run `/term clear` or `/subagents clear`, to hide finished entries without stopping jobs or deleting history.

@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { buildTaskPrompt, forkConversation, parseForkTurns } from "./src/context.ts";
 import {
   loadConfigDocument,
@@ -60,6 +61,27 @@ test("profile instructions and the assigned task have explicit prompt boundaries
     buildTaskPrompt("Inspect auth.", "Do not edit.", "careful"),
     '<subagent_instructions>\nProfile instructions with persona "careful":\nDo not edit.\n</subagent_instructions>\n\nTask:\nInspect auth.',
   );
+});
+
+test("archived prompts keep the latest instructions without duplicating them on each resume", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-resume-profile-"));
+  try {
+    const original = SessionManager.create(dir, dir);
+    original.appendMessage(user(buildTaskPrompt("First", "Read only", "review")));
+    original.appendMessage(assistant("Done"));
+    const archive = SessionManager.open(original.getSessionFile()!, dir, dir);
+    assert.equal(buildTaskPrompt("Next", "Read only", "review", archive), "Next");
+    const changed = buildTaskPrompt("Update", "Edit docs", "writer", archive);
+    assert.equal(changed, buildTaskPrompt("Update", "Edit docs", "writer"));
+    archive.appendMessage(user(changed));
+    assert.equal(buildTaskPrompt("Again", "Edit docs", "writer", archive), "Again");
+    assert.equal(
+      buildTaskPrompt("Revert", "Read only", "review", archive),
+      buildTaskPrompt("Revert", "Read only", "review"),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("fork_turns accepts none, all, and positive counts", () => {
