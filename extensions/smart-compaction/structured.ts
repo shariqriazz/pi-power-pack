@@ -102,7 +102,8 @@ export function selectStructuredTail(
     if (toolCalls(messages[lastAssistant]).some((call) => !answered.has(call.id))) end = lastAssistant;
   }
 
-  let start = end;
+  const sizes = new Map<number, number>();
+  const validStarts: number[] = [];
   let bytes = 0;
   for (let index = end - 1; index >= 0; index--) {
     const message = messages[index] as any;
@@ -111,31 +112,38 @@ export function selectStructuredTail(
     const size = byteSize(message);
     if (size === undefined) return undefined;
     if (bytes + size > maxBytes) break;
+    sizes.set(index, size);
     bytes += size;
-    if (START_ROLES.has(message.role)) start = index;
+    if (START_ROLES.has(message.role)) validStarts.push(index);
   }
-  if (start >= end) return undefined;
+  if (validStarts.length === 0) return undefined;
 
-  const window = messages.slice(start, end);
-  if (!window.some(hasSignedThinking)) return undefined;
-  // Recount the final window: the walk may have measured tool results before its first start.
-  const windowBytes = window.reduce((total, message) => total + (byteSize(message) ?? 0), 0);
-
-  // Providers reject tool calls and results without matching definitions.
-  const names = new Set(window.flatMap((message) => toolCalls(message).map((call) => call.name)));
   const sources = new Map(toolSources.map((source) => [source.name, source]));
-  const tools: Tool[] = [...names].map((name) => {
-    const source = sources.get(name);
-    return {
-      name,
-      description: source?.description ?? "Tool used earlier in this session.",
-      parameters: (source?.parameters ?? { type: "object", properties: {} }) as Tool["parameters"],
-    };
-  });
-  const toolBytes = byteSize(tools);
-  if (toolBytes === undefined || windowBytes + toolBytes > maxBytes) return undefined;
+  // Try widest valid start first; if tool definitions push bytes over maxBytes, shrink to the next valid start.
+  for (let pick = validStarts.length - 1; pick >= 0; pick--) {
+    const start = validStarts[pick]!;
+    const window = messages.slice(start, end);
+    if (!window.some(hasSignedThinking)) return undefined;
+    let windowBytes = 0;
+    for (let index = start; index < end; index++) windowBytes += sizes.get(index) ?? 0;
 
-  // Window bytes were measured on the stored messages, which carry the same
-  // content and signatures as the converted ones plus session-only fields.
-  return { start, end, messages: convertToLlm(window as AgentMessage[]), tools, bytes: windowBytes + toolBytes };
+    // Providers reject tool calls and results without matching definitions.
+    const names = new Set(window.flatMap((message) => toolCalls(message).map((call) => call.name)));
+    const tools: Tool[] = [...names].map((name) => {
+      const source = sources.get(name);
+      return {
+        name,
+        description: source?.description ?? "Tool used earlier in this session.",
+        parameters: (source?.parameters ?? { type: "object", properties: {} }) as Tool["parameters"],
+      };
+    });
+    const toolBytes = byteSize(tools);
+    if (toolBytes === undefined) return undefined;
+    if (windowBytes + toolBytes > maxBytes) continue;
+
+    // Window bytes were measured on the stored messages, which carry the same
+    // content and signatures as the converted ones plus session-only fields.
+    return { start, end, messages: convertToLlm(window as AgentMessage[]), tools, bytes: windowBytes + toolBytes };
+  }
+  return undefined;
 }

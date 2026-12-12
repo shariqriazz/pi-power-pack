@@ -97,27 +97,63 @@ for (const [network, prefix] of [
 ] as const)
   BLOCKED.addSubnet(network, prefix, "ipv6");
 
+function ipv4FromWords(high: number, low: number): string {
+  return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+}
+
+/** Parse any valid IPv6 textual form (compressed, uppercase, leading zeros, or dotted-quad tail) into 8 uint16 words. */
+function parseIpv6Words(address: string): Uint16Array | undefined {
+  let working = address;
+  const lastColon = working.lastIndexOf(":");
+  if (lastColon >= 0 && working.includes(".")) {
+    const tail = working.slice(lastColon + 1);
+    if (net.isIP(tail) !== 4) return undefined;
+    const octets = tail.split(".").map((part) => Number.parseInt(part, 10));
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = working.split("::");
+  if (halves.length > 2) return undefined;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - left.length - right.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return undefined;
+  const words = new Uint16Array(8);
+  let cursor = 0;
+  for (const part of left) words[cursor++] = Number.parseInt(part, 16);
+  cursor += missing;
+  for (const part of right) words[cursor++] = Number.parseInt(part, 16);
+  return words;
+}
+
 /** True for loopback, private, link-local (cloud metadata), CGNAT, multicast, and reserved addresses. */
 export function isBlockedAddress(address: string): boolean {
   const family = net.isIP(address);
   if (family === 4) return BLOCKED.check(address, "ipv4");
   if (family !== 6) return true;
-  // IPv4-mapped, NAT64, and 6to4 addresses reach an embedded IPv4 destination.
-  const embedded = /^(?:::ffff:|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/i.exec(address)?.[1];
-  if (embedded) return BLOCKED.check(embedded, "ipv4");
-  const mappedHex = /^(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(address);
-  if (mappedHex) {
-    const high = Number.parseInt(mappedHex[1]!, 16);
-    const low = Number.parseInt(mappedHex[2]!, 16);
-    return BLOCKED.check(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`, "ipv4");
+  if (BLOCKED.check(address, "ipv6")) return true;
+  const words = parseIpv6Words(address);
+  if (!words) return true;
+  // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), and NAT64 (64:ff9b::/96) embed IPv4 in the low 32 bits.
+  const zeroMid = words[2] === 0 && words[3] === 0 && words[4] === 0;
+  if (words[0] === 0 && words[1] === 0 && zeroMid && (words[5] === 0 || words[5] === 0xffff)) {
+    return BLOCKED.check(ipv4FromWords(words[6]!, words[7]!), "ipv4");
   }
-  const sixToFour = /^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/i.exec(address);
-  if (sixToFour) {
-    const high = Number.parseInt(sixToFour[1]!, 16);
-    const low = Number.parseInt(sixToFour[2]!, 16);
-    if (BLOCKED.check(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`, "ipv4")) return true;
+  if (words[0] === 0x0064 && words[1] === 0xff9b && zeroMid && words[5] === 0) {
+    return BLOCKED.check(ipv4FromWords(words[6]!, words[7]!), "ipv4");
   }
-  return BLOCKED.check(address, "ipv6");
+  // 6to4 (2002::/16) embeds IPv4 in bits 16..47.
+  if (words[0] === 0x2002 && BLOCKED.check(ipv4FromWords(words[1]!, words[2]!), "ipv4")) return true;
+  // Teredo (2001:0000::/32) embeds the bitwise-inverted client IPv4 in the low 32 bits.
+  if (
+    words[0] === 0x2001 &&
+    words[1] === 0 &&
+    BLOCKED.check(ipv4FromWords(words[6]! ^ 0xffff, words[7]! ^ 0xffff), "ipv4")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function privateAllowed() {

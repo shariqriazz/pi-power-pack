@@ -41,3 +41,51 @@ test("tailText returns a bounded UTF-8-safe tail without needing full output", (
   assert.equal(tail.includes("\uFFFD"), false);
   assert.match(tail, /final-line\n$/);
 });
+
+test("property: OutputBuffer preserves UTF-8 boundaries, spill completeness, and cursor accounting across evictions", () => {
+  let seed = 0x2f6e2b1;
+  const next = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed;
+  };
+  const alphabet = ["a", "b", "\n", "é", "€", "🚀", "🧪", "0123456789"];
+  for (const maxBytes of [8, 31, 128, 1024]) {
+    let spilled = "";
+    const buffer = new OutputBuffer(maxBytes, (chunk) => {
+      spilled += chunk;
+    });
+    let expectedAll = "";
+    let cursor = 0;
+    for (let step = 0; step < 600; step++) {
+      const pieces = 1 + (next() % 5);
+      let chunk = "";
+      for (let p = 0; p < pieces; p++) chunk += alphabet[next() % alphabet.length]!;
+      buffer.push(chunk);
+      expectedAll += chunk;
+
+      if (step % 17 === 0) {
+        const view = buffer.view();
+        const whole = buffer.readSince(0);
+        assert.equal(whole.text, view.text);
+        assert.equal(whole.omittedBytes, view.truncatedBytes);
+        assert.equal(whole.cursor, buffer.totalBytes);
+        assert.ok(Buffer.byteLength(view.text, "utf8") <= maxBytes);
+        assert.equal(view.text.includes("\uFFFD"), false);
+        assert.equal(expectedAll.endsWith(view.text), true);
+
+        const inc = buffer.readSince(cursor);
+        assert.equal(inc.text.includes("\uFFFD"), false);
+        assert.equal(inc.cursor, buffer.totalBytes);
+        cursor = inc.cursor;
+
+        const probe = next() % (maxBytes + 16);
+        const tail = buffer.tailText(probe);
+        assert.ok(Buffer.byteLength(tail, "utf8") <= probe);
+        assert.equal(tail.includes("\uFFFD"), false);
+        assert.equal(view.text.endsWith(tail), true);
+      }
+    }
+    assert.equal(spilled, expectedAll);
+    assert.equal(buffer.totalBytes, Buffer.byteLength(expectedAll, "utf8"));
+  }
+});

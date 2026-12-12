@@ -64,18 +64,118 @@ test("local, private, and metadata destinations are blocked by default", async (
     "fe80::1",
     "::ffff:127.0.0.1",
     "::ffff:7f00:1",
+    "0:0:0:0:0:ffff:7f00:1",
     "64:ff9b::7f00:1",
+    "0064:ff9b::7f00:1",
+    "64:ff9b:0:0:0:0:a9fe:a9fe",
     "64:ff9b::a00:1",
     "64:ff9b:1::7f00:1",
     "::ffff:0:7f00:1",
+    "::127.0.0.1",
+    "::a9fe:a9fe",
     "100::1",
     "2002:7f00:1::",
+    "2002:7f00::1",
+    "2002:0a00::1",
+    "2001:0000:0000:0000:0000:0000:80ff:fffe",
+    "2001:0000::5601:5601",
     "0.0.0.0",
   ]) {
     assert.equal(isBlockedAddress(address), true, address);
   }
-  for (const address of ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "64:ff9b::808:808"]) {
+  for (const address of [
+    "8.8.8.8",
+    "1.1.1.1",
+    "2606:4700:4700::1111",
+    "64:ff9b::808:808",
+    "0064:ff9b:0:0:0:0:0808:0808",
+    "2002:0808:0808::1",
+    "2001:0000:4136:e378:8000:63bf:f7f7:f7f7",
+  ]) {
     assert.equal(isBlockedAddress(address), false, address);
+  }
+});
+
+test("property: every IPv6 encoding of an embedded IPv4 matches isBlockedAddress(ipv4)", () => {
+  // Deterministic PRNG covering private, link-local, loopback, CGNAT, and public IPv4s.
+  let seed = 0x517cc1b7;
+  const next = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed;
+  };
+  const hex = (word: number, pad: boolean, upper: boolean) => {
+    const raw = word.toString(16);
+    const padded = pad ? raw.padStart(4, "0") : raw;
+    return upper ? padded.toUpperCase() : padded;
+  };
+  const formatWords = (words: number[], compress: boolean, pad: boolean, upper: boolean) => {
+    if (!compress) return words.map((word) => hex(word, pad, upper)).join(":");
+    let bestStart = -1;
+    let bestLen = 0;
+    for (let i = 0; i < 8;) {
+      if (words[i] !== 0) {
+        i++;
+        continue;
+      }
+      let j = i;
+      while (j < 8 && words[j] === 0) j++;
+      if (j - i > bestLen) {
+        bestStart = i;
+        bestLen = j - i;
+      }
+      i = j;
+    }
+    if (bestLen < 2) return words.map((word) => hex(word, pad, upper)).join(":");
+    const left = words
+      .slice(0, bestStart)
+      .map((word) => hex(word, pad, upper))
+      .join(":");
+    const right = words
+      .slice(bestStart + bestLen)
+      .map((word) => hex(word, pad, upper))
+      .join(":");
+    return `${left}::${right}`;
+  };
+
+  const samples: Array<[number, number, number, number]> = [
+    [127, 0, 0, 1],
+    [127, 0, 0, 0],
+    [10, 0, 0, 0],
+    [10, 255, 0, 1],
+    [169, 254, 169, 254],
+    [172, 16, 0, 1],
+    [192, 168, 1, 1],
+    [100, 64, 0, 1],
+    [0, 0, 0, 0],
+    [0, 0, 0, 1],
+    [8, 8, 8, 8],
+    [1, 1, 1, 1],
+    [93, 184, 216, 34],
+  ];
+  for (let i = 0; i < 80; i++) {
+    samples.push([next() & 255, next() & 255, next() & 255, next() & 255]);
+  }
+  for (const [a, b, c, d] of samples) {
+    const ipv4 = `${a}.${b}.${c}.${d}`;
+    const expected = isBlockedAddress(ipv4);
+    const hi = (a << 8) | b;
+    const lo = (c << 8) | d;
+    const families: number[][] = [
+      [0, 0, 0, 0, 0, 0xffff, hi, lo], // IPv4-mapped
+      [0, 0, 0, 0, 0, 0, hi, lo], // IPv4-compatible
+      [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo], // NAT64
+      [0x2002, hi, lo, 0, 0, 0, 0, 1], // 6to4
+      [0x2001, 0, 0x4136, 0xe378, 0x8000, 0x63bf, hi ^ 0xffff, lo ^ 0xffff], // Teredo
+    ];
+    for (const words of families) {
+      for (const compress of [false, true]) {
+        const encoded = formatWords(words, compress, (next() & 1) === 1, (next() & 1) === 1);
+        assert.equal(isBlockedAddress(encoded), expected, `${encoded} (embedded ${ipv4})`);
+      }
+    }
+    assert.equal(isBlockedAddress(`0:0:0:0:0:ffff:${ipv4}`), expected);
+    assert.equal(isBlockedAddress(`0064:ff9b:0:0:0:0:${ipv4}`), expected);
+    assert.equal(isBlockedAddress(`::${ipv4}`), expected);
   }
 });
 

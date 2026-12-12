@@ -77,7 +77,9 @@ export function maxRequestBytesForModel(
 ): number | undefined {
   const rules = config.maxRequestBytesByModel;
   const fallback =
-    typeof config.maxRequestBytes === "number" && config.maxRequestBytes > 0 ? config.maxRequestBytes : undefined;
+    typeof config.maxRequestBytes === "number" && Number.isFinite(config.maxRequestBytes) && config.maxRequestBytes > 0
+      ? Math.floor(config.maxRequestBytes)
+      : undefined;
   if (!rules || !providerId || !modelId) return fallback;
   const normalizedProvider = providerId.toLowerCase();
   const exactKey = `${normalizedProvider}/${modelId.toLowerCase()}`;
@@ -87,7 +89,7 @@ export function maxRequestBytesForModel(
     const normalizedKey = key.toLowerCase();
     if (normalizedKey === exactKey) {
       const value = rules[key];
-      return typeof value === "number" && value > 0 ? Math.floor(value) : undefined;
+      return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
     }
     if (!normalizedKey.includes("/")) {
       if (normalizedKey === normalizedProvider) providerKey = key;
@@ -102,7 +104,7 @@ export function maxRequestBytesForModel(
   globKeys.sort((a, b) => b.length - a.length);
   for (const key of [...globKeys, ...(providerKey ? [providerKey] : [])]) {
     const value = rules[key];
-    return typeof value === "number" && value > 0 ? Math.floor(value) : undefined;
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
   }
   return fallback;
 }
@@ -125,20 +127,25 @@ export function loadSmartCompactionConfig(file = smartCompactionConfigPath()): S
           ? (raw.thinkingLevel as SmartCompactionConfig["thinkingLevel"])
           : DEFAULT_SMART_COMPACTION_CONFIG.thinkingLevel,
       maxSummaryTokens:
-        typeof raw.maxSummaryTokens === "number" && raw.maxSummaryTokens > 0 ? raw.maxSummaryTokens : undefined,
+        typeof raw.maxSummaryTokens === "number" && Number.isFinite(raw.maxSummaryTokens) && raw.maxSummaryTokens > 0
+          ? raw.maxSummaryTokens
+          : undefined,
       thresholdMode:
         raw.thresholdMode && ["percent", "hard", "hybrid"].includes(raw.thresholdMode)
           ? (raw.thresholdMode as CompactionThresholdMode)
           : DEFAULT_SMART_COMPACTION_CONFIG.thresholdMode,
       thresholdPercent:
-        typeof raw.thresholdPercent === "number" && raw.thresholdPercent > 0 && raw.thresholdPercent <= 100
+        typeof raw.thresholdPercent === "number" &&
+        Number.isFinite(raw.thresholdPercent) &&
+        raw.thresholdPercent > 0 &&
+        raw.thresholdPercent <= 100
           ? raw.thresholdPercent
           : DEFAULT_SMART_COMPACTION_CONFIG.thresholdPercent,
       hardLimitTokens:
-        typeof raw.hardLimitTokens === "number" && raw.hardLimitTokens > 0
+        typeof raw.hardLimitTokens === "number" && Number.isFinite(raw.hardLimitTokens) && raw.hardLimitTokens > 0
           ? Math.floor(raw.hardLimitTokens)
           : DEFAULT_SMART_COMPACTION_CONFIG.hardLimitTokens,
-      ...(typeof raw.maxRequestBytes === "number" && raw.maxRequestBytes > 0
+      ...(typeof raw.maxRequestBytes === "number" && Number.isFinite(raw.maxRequestBytes) && raw.maxRequestBytes > 0
         ? { maxRequestBytes: Math.floor(raw.maxRequestBytes) }
         : {}),
       ...(raw.maxRequestBytesByModel && typeof raw.maxRequestBytesByModel === "object"
@@ -148,7 +155,7 @@ export function loadSmartCompactionConfig(file = smartCompactionConfigPath()): S
                 ([key, value]) =>
                   typeof key === "string" &&
                   key.trim().length > 0 &&
-                  (value === null || (typeof value === "number" && value >= 0)),
+                  (value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0)),
               ),
             ),
           }

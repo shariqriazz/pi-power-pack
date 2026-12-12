@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.4] - 2026-12-13
+
+- Web Fetch: parse IPv6 addresses into canonical 128-bit words before SSRF checks, closing bypasses across non-canonical NAT64, zero-compressed 6to4, IPv4-compatible `::/96`, and Teredo encodings.
+- Background Terminals: replace O(N²) chunk eviction and linear cursor scans in `OutputBuffer` with an amortized O(1) head pointer and O(log N) binary search.
+- Smart Compaction: account for replacement-note bytes in `omitOldestImages`, shrink `selectStructuredTail` to fit tool definitions instead of dropping the structured window, and reject non-finite numeric byte ceilings.
+- Media Understanding: crop EXIF-rotated regions in one Sharp pass instead of PNG-encoding and re-decoding the full image first.
+
 ## [0.12.3] - 2026-12-13
 
 - Fusion recovers from missing sidekick archives, checks for active writers before switching to direct work, and preserves the retry after a failed baseline.

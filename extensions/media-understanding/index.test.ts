@@ -305,3 +305,33 @@ test(
     }
   }),
 );
+
+test("cropImage extracts the exact displayed quadrant on EXIF-rotated images and clamps negative edges", async () => {
+  const { cropImage } = await import("./index.ts");
+  const sharp = (await import("sharp")).default;
+  const w = 120;
+  const h = 60;
+  const raw = Buffer.alloc(w * h * 3);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 3;
+      raw[idx] = x < w / 2 ? 250 : 10;
+      raw[idx + 1] = y < h / 2 ? 250 : 10;
+      raw[idx + 2] = 40;
+    }
+  }
+  // EXIF orientation 6 rotates 90 degrees CW -> displayed 60x120; original bottom-left (R=250,G=10) moves to top-left.
+  const exifJpeg = await sharp(raw, { raw: { width: w, height: h, channels: 3 } })
+    .withMetadata({ orientation: 6 })
+    .jpeg({ quality: 98 })
+    .toBuffer();
+  const cropped = await cropImage(exifJpeg, [-5, -5, 20, 20]);
+  assert.equal(cropped.width, 20);
+  assert.equal(cropped.height, 20);
+  assert.equal(cropped.note, "[Region 0,0 to 20,20 of the 60x120 original.]");
+  const pixels = await sharp(Buffer.from(cropped.image.data, "base64")).raw().toBuffer();
+  assert.ok(
+    pixels[0]! > 200 && pixels[1]! < 40,
+    `expected rotated top-left red pixel, got [${pixels[0]},${pixels[1]}]`,
+  );
+});

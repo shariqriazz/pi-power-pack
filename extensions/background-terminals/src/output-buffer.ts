@@ -8,6 +8,7 @@ interface Chunk {
 
 export class OutputBuffer {
   private chunks: Chunk[] = [];
+  private head = 0;
   private retainedBytes = 0;
   private cachedText = "";
   private cacheValid = true;
@@ -28,6 +29,13 @@ export class OutputBuffer {
     return this._totalBytes;
   }
 
+  private compact(): void {
+    if (this.head >= 256 && this.head * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.head);
+      this.head = 0;
+    }
+  }
+
   push(text: string): void {
     if (!text) return;
     this.spill?.(text);
@@ -45,14 +53,16 @@ export class OutputBuffer {
       let start = Math.max(0, raw.length - this.maxRetainedBytes);
       while (start < raw.length && (raw[start]! & 0xc0) === 0x80) start++;
       const retained = raw.subarray(start).toString("utf8");
+      const retainedBytes = Buffer.byteLength(retained, "utf8");
       this.chunks = [
         {
-          start: chunk.end - Buffer.byteLength(retained, "utf8"),
+          start: chunk.end - retainedBytes,
           end: chunk.end,
           text: retained,
         },
       ];
-      this.retainedBytes = Buffer.byteLength(retained, "utf8");
+      this.head = 0;
+      this.retainedBytes = retainedBytes;
       this._truncatedBytes = this._totalBytes - this.retainedBytes;
       this.cacheValid = false;
       return;
@@ -60,12 +70,12 @@ export class OutputBuffer {
 
     this.chunks.push(chunk);
     this.retainedBytes += bytes;
-    while (this.retainedBytes > this.maxRetainedBytes && this.chunks.length > 1) {
-      const removed = this.chunks.shift();
-      if (!removed) break;
+    while (this.retainedBytes > this.maxRetainedBytes && this.chunks.length - this.head > 1) {
+      const removed = this.chunks[this.head++]!;
       this.retainedBytes -= removed.end - removed.start;
       this._truncatedBytes = removed.end;
     }
+    this.compact();
     this.cacheValid = false;
   }
 
@@ -78,29 +88,42 @@ export class OutputBuffer {
       Number.isSafeInteger(cursor) && (cursor ?? 0) >= 0
         ? Math.min(cursor!, this._totalBytes)
         : Math.max(0, this._totalBytes - this.retainedBytes);
-    const firstAvailable = this.chunks[0]?.start ?? this._totalBytes;
+    const firstAvailable = this.chunks[this.head]?.start ?? this._totalBytes;
     const effective = Math.max(requested, firstAvailable);
     const omittedBytes = Math.max(0, firstAvailable - requested);
-    const text = this.chunks
-      .filter((chunk) => chunk.end > effective)
-      .map((chunk) => {
-        if (chunk.start >= effective) return chunk.text;
+    if (effective >= this._totalBytes || this.head >= this.chunks.length) {
+      return { text: "", cursor: this._totalBytes, omittedBytes };
+    }
+    // Binary-search for the first chunk with chunk.end > effective.
+    let lo = this.head;
+    let hi = this.chunks.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.chunks[mid]!.end <= effective) lo = mid + 1;
+      else hi = mid;
+    }
+    const parts: string[] = [];
+    for (let index = lo; index < this.chunks.length; index++) {
+      const chunk = this.chunks[index]!;
+      if (chunk.start >= effective) {
+        parts.push(chunk.text);
+      } else {
         const skip = effective - chunk.start;
         const raw = Buffer.from(chunk.text, "utf8");
         let offset = Math.min(skip, raw.length);
         while (offset < raw.length && (raw[offset]! & 0xc0) === 0x80) offset++;
-        return raw.subarray(offset).toString("utf8");
-      })
-      .join("");
-    return { text, cursor: this._totalBytes, omittedBytes };
+        parts.push(raw.subarray(offset).toString("utf8"));
+      }
+    }
+    return { text: parts.join(""), cursor: this._totalBytes, omittedBytes };
   }
 
   /** Return at most the last maxBytes of retained output without joining the full buffer. */
   tailText(maxBytes: number): string {
-    if (maxBytes <= 0 || this.chunks.length === 0) return "";
+    if (maxBytes <= 0 || this.head >= this.chunks.length) return "";
     let collected = 0;
     const tail: string[] = [];
-    for (let index = this.chunks.length - 1; index >= 0 && collected < maxBytes; index--) {
+    for (let index = this.chunks.length - 1; index >= this.head && collected < maxBytes; index--) {
       const chunk = this.chunks[index]!;
       const chunkBytes = chunk.end - chunk.start;
       if (collected + chunkBytes <= maxBytes) {
@@ -120,7 +143,9 @@ export class OutputBuffer {
 
   view(): TerminalOutputView {
     if (!this.cacheValid) {
-      this.cachedText = this.chunks.map((chunk) => chunk.text).join("");
+      const parts: string[] = [];
+      for (let index = this.head; index < this.chunks.length; index++) parts.push(this.chunks[index]!.text);
+      this.cachedText = parts.join("");
       this.cacheValid = true;
     }
     return {

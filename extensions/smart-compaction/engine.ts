@@ -609,6 +609,7 @@ export function measureMessages(messages: readonly AgentMessage[]): { tokens: nu
 
 export const OMITTED_IMAGE_NOTE =
   "[Image left out of this request to stay under the request size limit; the session keeps it.]";
+const OMITTED_IMAGE_NOTE_BYTES = Buffer.byteLength(JSON.stringify({ type: "text", text: OMITTED_IMAGE_NOTE }));
 
 /**
  * For one request only: copies of `messages` with the oldest images replaced by
@@ -625,16 +626,20 @@ export function omitOldestImages(messages: readonly AgentMessage[], maxBytes: nu
     if (!Array.isArray(message?.content) || !message.content.some((block: any) => block?.type === "image")) continue;
     const before = measureMessages([message]).bytes;
     const content: unknown[] = [];
-    let saved = 0;
+    let netSaved = 0;
     for (const block of message.content) {
-      if (block?.type === "image" && total - saved > maxBytes) {
-        content.push({ type: "text", text: OMITTED_IMAGE_NOTE });
-        saved += Buffer.byteLength(JSON.stringify(block));
-      } else {
-        content.push(block);
+      if (block?.type === "image" && total - netSaved > maxBytes) {
+        const blockBytes = Buffer.byteLength(JSON.stringify(block));
+        const delta = blockBytes - OMITTED_IMAGE_NOTE_BYTES;
+        if (delta > 0) {
+          content.push({ type: "text", text: OMITTED_IMAGE_NOTE });
+          netSaved += delta;
+          continue;
+        }
       }
+      content.push(block);
     }
-    if (saved === 0) continue;
+    if (netSaved === 0) continue;
     const replacement = { ...message, content } as AgentMessage;
     result[index] = replacement;
     total += measureMessages([replacement]).bytes - before;

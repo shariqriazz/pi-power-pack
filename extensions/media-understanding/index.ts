@@ -249,17 +249,27 @@ export async function cropImage(
   region: number[],
 ): Promise<{ image: ImageContent; width: number; height: number; note: string }> {
   const sharp = await loadSharp();
-  const rotated = await sharp(bytes).rotate().png().toBuffer({ resolveWithObject: true });
-  const { width: fullWidth, height: fullHeight } = rotated.info;
+  const meta = await sharp(bytes).metadata();
+  const swapped = (meta.orientation ?? 1) >= 5;
+  let fullWidth = swapped ? meta.height : meta.width;
+  let fullHeight = swapped ? meta.width : meta.height;
+  let source = sharp(bytes).rotate();
+  if (!fullWidth || !fullHeight) {
+    // Rare inputs without header dimensions fall back to raw pixels (still skipping full-frame PNG encode).
+    const raw = await source.raw().toBuffer({ resolveWithObject: true });
+    fullWidth = raw.info.width;
+    fullHeight = raw.info.height;
+    source = sharp(raw.data, { raw: { width: fullWidth, height: fullHeight, channels: raw.info.channels } });
+  }
   const [x1, y1, x2, y2] = region as [number, number, number, number];
-  const left = Math.min(x1, x2);
-  const top = Math.min(y1, y2);
+  const left = Math.max(0, Math.min(x1, x2));
+  const top = Math.max(0, Math.min(y1, y2));
   const right = Math.min(fullWidth, Math.max(x1, x2));
   const bottom = Math.min(fullHeight, Math.max(y1, y2));
   if (right - left < 1 || bottom - top < 1) {
     throw new Error(`Region ${JSON.stringify(region)} is outside the ${fullWidth}x${fullHeight} image.`);
   }
-  const crop = await sharp(rotated.data)
+  const crop = await source
     .extract({ left, top, width: right - left, height: bottom - top })
     .png()
     .toBuffer();

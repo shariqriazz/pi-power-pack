@@ -1372,5 +1372,136 @@ describe("smart-compaction case-insensitive byte ceilings and summarizer budget"
       config,
     );
     assert.ok(budget <= 1_000_000, `expected budget <= 1_000_000, got ${budget}`);
+    assert.equal(
+      maxRequestBytesForModel(
+        {
+          version: 1,
+          enabled: true,
+          model: "inherit",
+          maxRequestBytes: Number.POSITIVE_INFINITY,
+          maxRequestBytesByModel: { "openrouter/qwen/*": Number.POSITIVE_INFINITY },
+        },
+        "openrouter",
+        "qwen/coder",
+      ),
+      undefined,
+    );
+  });
+});
+
+describe("smart-compaction invariants", () => {
+  it("omitOldestImages accounts for replacement note bytes in multi-image messages and strictly shrinks", async () => {
+    const { omitOldestImages, measureMessages, OMITTED_IMAGE_NOTE } = await import("./engine.ts");
+    const noteBytes = Buffer.byteLength(JSON.stringify({ type: "text", text: OMITTED_IMAGE_NOTE }));
+    // Counterexample: small image (slightly larger than note) followed by huge image in one message.
+    const smallImg = { type: "image", mimeType: "image/png", data: "a".repeat(120) };
+    const hugeImg = { type: "image", mimeType: "image/png", data: "b".repeat(8_000) };
+    const tinyImg = { type: "image", mimeType: "image/png", data: "c".repeat(4) };
+    const msg = { role: "user", content: [tinyImg, smallImg, hugeImg], timestamp: 1 } as any;
+    const before = measureMessages([msg]).bytes;
+    const maxBytes = before - 100;
+    const result = omitOldestImages([msg], maxBytes);
+    assert.ok(result);
+    const after = measureMessages(result).bytes;
+    assert.ok(after <= maxBytes, `expected ${after} <= ${maxBytes}`);
+    // Tiny image smaller than the replacement note must not be swapped (would inflate bytes).
+    assert.equal((result[0] as any).content[0].type, "image");
+    assert.equal((result[0] as any).content[1].type, "text");
+    assert.equal((result[0] as any).content[2].type, "text");
+
+    // Property over deterministic random multi-image conversations.
+    let seed = 0x1234567;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    for (let trial = 0; trial < 40; trial++) {
+      const messages = Array.from({ length: 1 + (next() % 5) }, (_, index) => ({
+        role: "user",
+        timestamp: index + 1,
+        content: Array.from({ length: 1 + (next() % 4) }, () =>
+          next() % 2 === 0
+            ? { type: "text", text: "x".repeat(20 + (next() % 200)) }
+            : { type: "image", mimeType: "image/png", data: "z".repeat(4 + (next() % 3000)) },
+        ),
+      })) as any[];
+      const origBytes = measureMessages(messages).bytes;
+      const limit = Math.max(100, Math.floor((origBytes * (20 + (next() % 80))) / 100));
+      const omitted = omitOldestImages(messages, limit);
+      if (!omitted) {
+        const hasRemovable = messages.some((m) =>
+          m.content.some((b: any) => b.type === "image" && Buffer.byteLength(JSON.stringify(b)) > noteBytes),
+        );
+        assert.ok(origBytes <= limit || !hasRemovable);
+      } else {
+        const nextBytes = measureMessages(omitted).bytes;
+        assert.ok(nextBytes < origBytes, `expected strictly smaller: ${nextBytes} < ${origBytes}`);
+        const remainingRemovable = omitted.some((m: any) =>
+          m.content.some((b: any) => b.type === "image" && Buffer.byteLength(JSON.stringify(b)) > noteBytes),
+        );
+        assert.ok(nextBytes <= limit || !remainingRemovable, `left removable image while ${nextBytes} > ${limit}`);
+      }
+    }
+  });
+
+  it("selectStructuredTail trims to fit tool definitions and preserves start/model/tool invariants", async () => {
+    const { selectStructuredTail } = await import("./structured.ts");
+    const targetModel = {
+      provider: "anthropic",
+      id: "claude-test",
+      api: "anthropic-messages",
+      contextWindow: 200_000,
+      maxTokens: 16_000,
+    } as any;
+    const bigToolSource = {
+      name: "read",
+      description: "D".repeat(1_500),
+      parameters: { type: "object", properties: { path: { type: "string" } } },
+    };
+    const messages = [
+      { role: "user", content: [{ type: "text", text: "u".repeat(1_200) }], timestamp: 1 },
+      {
+        role: "assistant",
+        provider: "anthropic",
+        id: "a1",
+        model: "claude-test",
+        api: "anthropic-messages",
+        stopReason: "toolUse",
+        timestamp: 2,
+        content: [
+          { type: "thinking", thinking: "t", thinkingSignature: "sig-1" },
+          { type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } },
+        ],
+      },
+      { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "ok" }], timestamp: 3 },
+      {
+        role: "assistant",
+        provider: "anthropic",
+        id: "a2",
+        model: "claude-test",
+        api: "anthropic-messages",
+        stopReason: "stop",
+        timestamp: 4,
+        content: [
+          { type: "thinking", thinking: "t2", thinkingSignature: "sig-2" },
+          { type: "text", text: "done" },
+        ],
+      },
+    ] as any[];
+
+    // Budget tight enough that all 4 messages + tool definition exceed maxBytes, but shrinking past index 0 fits.
+    const tail = selectStructuredTail(messages, targetModel, [bigToolSource], 2_600);
+    assert.ok(tail, "expected selectStructuredTail to shrink past oldest message instead of failing");
+    assert.ok(tail.bytes <= 2_600, `expected ${tail.bytes} <= 2600`);
+    assert.notEqual(tail.messages[0]?.role, "toolResult");
+    for (const msg of tail.messages as any[]) {
+      if (msg.role === "assistant") assert.equal(msg.model, targetModel.id);
+    }
+    const declared = new Set(tail.tools.map((t) => t.name));
+    for (const msg of tail.messages as any[]) {
+      if (msg.role === "assistant" && Array.isArray(msg.content)) {
+        for (const b of msg.content) if (b.type === "toolCall") assert.ok(declared.has(b.name));
+      }
+    }
   });
 });

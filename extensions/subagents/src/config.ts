@@ -4,7 +4,6 @@ import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { REASONING_EFFORTS, type ReasoningEffort } from "./domain.ts";
 import { FUSION_PROFILES } from "./fusion.ts";
 
-export const AGENT_TYPES = ["general-purpose", "explore", "plan"] as const;
 export const CAPABILITY_MODES = ["read-only", "read-write", "execute", "all"] as const;
 export const ISOLATION_MODES = ["none", "worktree"] as const;
 export const RUNTIME_MODES = ["in-process", "process"] as const;
