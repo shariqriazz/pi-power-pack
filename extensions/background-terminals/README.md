@@ -20,6 +20,8 @@ When a model-started terminal exits, its status and a bounded output tail are de
 
 ## User interface
 
+Press `c` in the list or run `/term clear` to hide all finished terminals, including failures and stopped jobs, from `/term` and `/ps`. This leaves running jobs, messages and retained logs alone. In the detail view, `c` still goes to the program.
+
 `/term`, `/term list`, and `/ps` open the fullscreen control center. `/term start <command>` starts the process and immediately returns to the editor; `/term stop <id> [id…]` stops exact processes. The control center provides:
 
 - live counts and status;

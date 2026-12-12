@@ -3,6 +3,23 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 export type SemanticState = "active" | "success" | "warning" | "error" | "muted";
 
+// Managers retain one snapshot object per job. Hide only its current result, not a resumed run.
+interface DashboardJob {
+  readonly status: string;
+  readonly settledAt?: number;
+}
+const dismissed = new WeakMap<DashboardJob, number | undefined>();
+
+export function dashboardRows<T extends DashboardJob>(jobs: readonly T[]) {
+  return jobs.filter((job) => job.status === "running" || !dismissed.has(job) || dismissed.get(job) !== job.settledAt);
+}
+
+export function clearFinished(jobs: readonly DashboardJob[]) {
+  const finished = dashboardRows(jobs).filter((job) => job.status !== "running");
+  for (const job of finished) dismissed.set(job, job.settledAt);
+  return finished.length;
+}
+
 const STATE_COLORS = {
   active: "accent",
   success: "success",

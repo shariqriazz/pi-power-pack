@@ -25,7 +25,7 @@ import { clearActivitySource, setActivitySource } from "../shared/activity-dock.
 import { settlementDelivery } from "../shared/settlement-delivery.ts";
 import { toolCallCard, toolResultCard } from "../shared/tool-card.ts";
 import { resolveStandaloneChildProjectTrust } from "../shared/child-session.ts";
-import { oneLine, sanitizeTerminalText } from "../shared/tui-dashboard.ts";
+import { clearFinished, dashboardRows, oneLine, sanitizeTerminalText } from "../shared/tui-dashboard.ts";
 import {
   formatElapsed,
   latestText,
@@ -1674,7 +1674,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("subagents", {
     description: "Inspect agents, peer messages, profiles, or configuration, or switch Fusion mode",
     getArgumentCompletions: (prefix) =>
-      ["agents", "peers", "profiles", "config", "fusion", "fusion on", "fusion off"]
+      ["agents", "clear", "peers", "profiles", "config", "fusion", "fusion on", "fusion off"]
         .filter((value) => value.startsWith(prefix.trim()))
         .map((value) => ({ value, label: value })),
     handler: async (args, ctx) => {
@@ -1730,6 +1730,10 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       const manager = await getManager();
+      if (action === "clear") {
+        ctx.ui.notify(`Cleared ${clearFinished(manager.view.list())} finished subagents from the dashboard.`, "info");
+        return;
+      }
       if (action === "peers") {
         await openPeerMessageViewer(ctx, manager.view);
         return;
@@ -1759,11 +1763,11 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       if (action !== "agents") {
-        ctx.ui.notify("Use /subagents agents, peers, profiles, config, or fusion", "error");
+        ctx.ui.notify("Use /subagents agents, clear, peers, profiles, config, or fusion", "error");
         return;
       }
-      if (manager.view.size() === 0) {
-        ctx.ui.notify("No subagents yet. The agent spawns them with spawn_agent.", "info");
+      if (!dashboardRows(manager.view.list()).length) {
+        ctx.ui.notify("No subagents to display.", "info");
         return;
       }
       await openSubagentPicker(ctx, manager.view);

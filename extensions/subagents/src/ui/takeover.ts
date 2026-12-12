@@ -11,7 +11,16 @@ import type { Component, Focusable, TUI } from "@earendil-works/pi-tui";
 import { Input, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { formatElapsed, latestText, type SubagentSnapshot } from "../domain.ts";
 import { contextPercent, formatContextUtilization } from "../../../shared/context-utilization.ts";
-import { joinSides, meter, oneLine, padLine, stateLabel, viewportSlice } from "../../../shared/tui-dashboard.ts";
+import {
+  clearFinished,
+  dashboardRows,
+  joinSides,
+  meter,
+  oneLine,
+  padLine,
+  stateLabel,
+  viewportSlice,
+} from "../../../shared/tui-dashboard.ts";
 import type { SubagentReadModel } from "../manager.ts";
 import { workOutcome, outcomeColor } from "../fusion.ts";
 import { buildTranscriptLines } from "./transcript.ts";
@@ -55,7 +64,7 @@ export async function openSubagentPicker(ctx: ExtensionCommandContext, view: Sub
   const selection: DashboardSelection = { index: 0 };
 
   while (true) {
-    if (view.size() === 0) {
+    if (!dashboardRows(view.list()).length) {
       ctx.ui.notify("No subagents", "info");
       return;
     }
@@ -199,7 +208,7 @@ export class SubagentDashboard implements Component {
   }
 
   private subs(): ReadonlyArray<SubagentSnapshot> {
-    return this.view.list();
+    return dashboardRows(this.view.list());
   }
 
   private cleanup() {
@@ -224,6 +233,12 @@ export class SubagentDashboard implements Component {
     const subs = this.subs();
     reconcileDashboardSelection(this.selection, subs);
 
+    if (data === "c") {
+      this.abortArmed = undefined;
+      if (clearFinished(subs) === subs.length) this.close(null);
+      else this.tui.requestRender();
+      return;
+    }
     if (this.keybindings.matches(data, "tui.select.cancel")) {
       if (this.abortArmed) {
         this.abortArmed = undefined;
@@ -345,7 +360,7 @@ export class SubagentDashboard implements Component {
       truncateToWidth(
         theme.fg(
           "dim",
-          `  ${configuredKeys(this.keybindings, "tui.select.up")}/${configuredKeys(this.keybindings, "tui.select.down")}/jk select · ${configuredKeys(this.keybindings, "tui.select.confirm")} take over · ${this.abortArmed ? "x again to abort · esc cancel" : "x abort (confirm)"} · ${configuredKeys(this.keybindings, "tui.select.cancel")} close`,
+          `  ${configuredKeys(this.keybindings, "tui.select.up")}/${configuredKeys(this.keybindings, "tui.select.down")}/jk select · ${configuredKeys(this.keybindings, "tui.select.confirm")} take over · c clear finished · ${this.abortArmed ? "x again to abort · esc cancel" : "x abort (confirm)"} · ${configuredKeys(this.keybindings, "tui.select.cancel")} close`,
         ),
         width,
       ),

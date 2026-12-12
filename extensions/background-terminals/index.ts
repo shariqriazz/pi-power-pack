@@ -13,7 +13,14 @@ import { clearActivitySource, setActivitySource } from "../shared/activity-dock.
 import { ACTIVE_TERMINALS, publishSessionLines, sessionKeyOf } from "../shared/session-published.ts";
 import { settlementDelivery } from "../shared/settlement-delivery.ts";
 import { toolCallCard, toolResultCard } from "../shared/tool-card.ts";
-import { formatDurationMs, oneLine, sanitizeTerminalText, stateLabel } from "../shared/tui-dashboard.ts";
+import {
+  clearFinished,
+  dashboardRows,
+  formatDurationMs,
+  oneLine,
+  sanitizeTerminalText,
+  stateLabel,
+} from "../shared/tui-dashboard.ts";
 import { TerminalManager, MAX_RUNNING_TERMINALS } from "./src/manager.ts";
 import { formatCompletion, formatReadResult, formatTerminal } from "./src/presentation.ts";
 import { terminalElapsedMs, type TerminalReadResult, type TerminalSnapshot } from "./src/types.ts";
@@ -560,28 +567,32 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
   });
 
   const openCommand = async (ctx: ExtensionCommandContext) => {
-    const terminals = getManager().list();
+    const terminals = dashboardRows(getManager().list());
     if (ctx.mode !== "tui") {
       if (ctx.hasUI)
         ctx.ui.notify(terminals.length ? terminals.map(formatTerminal).join("\n") : "No background terminals.", "info");
       return;
     }
     if (terminals.length === 0) {
-      ctx.ui.notify("No background terminals yet. The agent starts them with start_terminal.", "info");
+      ctx.ui.notify("No background terminals to display.", "info");
       return;
     }
     await openTerminalDashboard(ctx, getManager().view);
   };
 
   pi.registerCommand("term", {
-    description: "Start, stop, list, or inspect background terminals",
+    description: "Start, stop, list, inspect, or clear finished background terminals",
     getArgumentCompletions: (prefix) => {
-      const values = ["start", "stop", "list"];
+      const values = ["start", "stop", "list", "clear"];
       const filtered = values.filter((value) => value.startsWith(prefix.trim()));
       return filtered.length ? filtered.map((value) => ({ value, label: value })) : null;
     },
     handler: async (args, ctx) => {
       const trimmed = args.trim();
+      if (trimmed === "clear") {
+        ctx.ui.notify(`Cleared ${clearFinished(getManager().list())} finished terminals from the dashboard.`, "info");
+        return;
+      }
       if (trimmed.startsWith("start ")) {
         const command = trimmed.slice("start ".length).trim();
         if (!command) {
@@ -622,7 +633,7 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
         return;
       }
       if (trimmed && trimmed !== "list") {
-        ctx.ui.notify("Use /term, /term list, /term start <command>, or /term stop <id>.", "error");
+        ctx.ui.notify("Use /term, /term list, /term clear, /term start <command>, or /term stop <id>.", "error");
         return;
       }
       await openCommand(ctx);

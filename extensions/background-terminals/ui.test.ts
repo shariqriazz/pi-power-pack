@@ -26,8 +26,9 @@ const snapshot = {
 
 test("terminal dashboard renders bounded live PTY metadata and output", () => {
   const listeners = new Set<() => void>();
+  const finished = { ...snapshot, id: "term-2", title: "Old job", status: "failed", settledAt: 10 };
   const view = {
-    list: () => [snapshot],
+    list: () => [snapshot, finished],
     get: () => snapshot,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -61,6 +62,13 @@ test("terminal dashboard renders bounded live PTY metadata and output", () => {
     assert.match(text, /Development server/);
     assert.match(text, /ready on http:\/\/127\.0\.0\.1:3000/);
     assert.ok(lines.every((line) => visibleWidth(line) <= 120));
+    assert.match(text, /Old job/);
+    assert.match(text, /c clear finished/);
+    dashboard.handleInput("c");
+    const cleared = dashboard.render(120).join("\n");
+    assert.doesNotMatch(cleared, /Old job/);
+    assert.match(cleared, /Development server/);
+    assert.equal(view.list().length, 2);
   } finally {
     dashboard.dispose();
   }
@@ -96,9 +104,9 @@ test("terminal detail sends printable keys to the input and stops only on ctrl+x
     () => {},
   );
   try {
-    for (const key of "xxjkgG") detail.handleInput(key);
+    for (const key of "cxxjkgG") detail.handleInput(key);
     detail.handleInput("\r");
-    assert.deepEqual(writes, ["xxjkgG\r"]);
+    assert.deepEqual(writes, ["cxxjkgG\r"]);
     assert.deepEqual(kills, []);
     detail.handleInput("\x18");
     detail.handleInput("\x18");

@@ -16,7 +16,7 @@ import {
 import type { TerminalManagerView } from "./manager.ts";
 import type { TerminalSnapshot } from "./types.ts";
 import { terminalElapsedMs } from "./types.ts";
-import { formatDurationMs } from "../../shared/tui-dashboard.ts";
+import { clearFinished, dashboardRows, formatDurationMs } from "../../shared/tui-dashboard.ts";
 
 function configuredKeys(
   keybindings: KeybindingsManager,
@@ -83,7 +83,7 @@ export function reconcileTerminalSelection(
 
 export async function openTerminalDashboard(ctx: ExtensionCommandContext, view: TerminalManagerView): Promise<void> {
   const selection: Selection = { index: 0 };
-  while (view.list().length > 0) {
+  while (dashboardRows(view.list()).length > 0) {
     const selected = await ctx.ui.custom<string | null>(
       (tui, theme, keybindings, done) => new TerminalDashboard(tui, theme, keybindings, view, selection, done),
       {
@@ -166,8 +166,14 @@ export class TerminalDashboard implements Component {
   }
 
   handleInput(data: string): void {
-    const terminals = this.view.list();
+    const terminals = dashboardRows(this.view.list());
     reconcileTerminalSelection(this.selection, terminals);
+    if (data === "c") {
+      this.killArmed = undefined;
+      if (clearFinished(terminals) === terminals.length) this.close(null);
+      else this.tui.requestRender();
+      return;
+    }
     if (this.keybindings.matches(data, "tui.select.cancel") || data === "q") {
       this.close(null);
       return;
@@ -210,7 +216,7 @@ export class TerminalDashboard implements Component {
 
   render(width: number): string[] {
     const theme = this.theme;
-    const terminals = this.view.list();
+    const terminals = dashboardRows(this.view.list());
     reconcileTerminalSelection(this.selection, terminals);
     const selected = terminals[this.selection.index];
     const running = terminals.filter((terminal) => terminal.status === "running").length;
@@ -261,7 +267,7 @@ export class TerminalDashboard implements Component {
       truncateToWidth(
         theme.fg(
           "dim",
-          `  ${configuredKeys(this.keybindings, "tui.select.up")}/${configuredKeys(this.keybindings, "tui.select.down")}/jk select · ${configuredKeys(this.keybindings, "tui.select.confirm")} inspect · ${killHint} · ${configuredKeys(this.keybindings, "tui.select.cancel")} close`,
+          `  ${configuredKeys(this.keybindings, "tui.select.up")}/${configuredKeys(this.keybindings, "tui.select.down")}/jk select · ${configuredKeys(this.keybindings, "tui.select.confirm")} inspect · c clear finished · ${killHint} · ${configuredKeys(this.keybindings, "tui.select.cancel")} close`,
         ),
         width,
       ),

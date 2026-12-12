@@ -155,6 +155,8 @@ Children share the workspace by default. `isolation: "worktree"` needs a clean s
 
 ## UI
 
+Press `c` in the list or run `/subagents clear` to hide all finished runs, including failed and cancelled ones. Running agents stay visible. Messages, saved sessions and worktrees remain intact. A resumed agent appears again.
+
 Lifecycle tools render as compact cards with expandable detail. Running children appear in the shared **Active work** dock with elapsed time and their current tool.
 
 - `/subagents` or `/subagents agents` opens the dashboard: a split list and inspector on wide terminals with status counts, model, profile, access, context use, current tool, queue, and latest output. Stopping a running child takes `x` twice.

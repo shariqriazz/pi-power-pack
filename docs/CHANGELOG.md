@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.12.2] - 2026-12-12
+
+- Press `c` in the terminal or subagent list, or run `/term clear` or `/subagents clear`, to hide finished entries without stopping jobs or deleting history.
+
 ## [0.12.1] - 2026-12-12
 
 - Background terminals: prevent unattended Git and GitHub CLI commands from waiting for pager input. Manual `/term start` sessions keep the user's pager.

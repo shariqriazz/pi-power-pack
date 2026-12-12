@@ -53,8 +53,9 @@ test("wide dashboard renders a bounded split-pane operations view", () => {
   } as any;
   const listeners = new Set<() => void>();
   const aborted: string[] = [];
+  const old = { ...snapshot, id: "sa-2", title: "Prior work", status: "cancelled", settledAt: 10 };
   const view = {
-    list: () => [snapshot],
+    list: () => [snapshot, old],
     get: () => snapshot,
     size: () => 1,
     subscribe(listener: () => void) {
@@ -89,6 +90,15 @@ test("wide dashboard renders a bounded split-pane operations view", () => {
     assert.match(lines.join("\n"), /CONTEXT/);
     assert.match(lines.join("\n"), /LATEST/);
     assert.ok(lines.every((line) => visibleWidth(line) <= 120));
+    assert.match(lines.join("\n"), /Prior work/);
+    component.handleInput("c");
+    assert.doesNotMatch(component.render(120).join("\n"), /Prior work/);
+    assert.match(component.render(120).join("\n"), /Inspect the terminal/);
+    old.status = "running";
+    assert.match(component.render(120).join("\n"), /Prior work/);
+    old.status = "done";
+    old.settledAt = 20;
+    assert.match(component.render(120).join("\n"), /Prior work/);
     component.handleInput("x");
     assert.deepEqual(aborted, []);
     assert.match(component.render(120).join("\n"), /x again to abort/);
