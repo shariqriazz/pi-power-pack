@@ -255,7 +255,12 @@ export class TerminalManager {
           cols,
           rows,
           cwd: options.cwd,
-          env: { ...this.environment, TERM: "xterm-256color" },
+          // PTYs look interactive to gh and git. A pager can wait forever before the next command runs.
+          env: {
+            ...this.environment,
+            TERM: "xterm-256color",
+            ...(options.disablePager ? { PAGER: "cat", GH_PAGER: "cat", GIT_PAGER: "cat" } : {}),
+          },
         });
       } catch (error) {
         spill.end();

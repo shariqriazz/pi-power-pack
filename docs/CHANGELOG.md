@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.12.1] - 2026-12-12
+
+- Background terminals: prevent unattended Git and GitHub CLI commands from waiting for pager input. Manual `/term start` sessions keep the user's pager.
+
 ## [0.12.0] - 2026-12-12
 
 - Subagents: use `/fusion` for session-only delegation, model and effort selection, and branch usage. A project file alone no longer enables Fusion. For a persistent default, use `/subagents fusion on`.

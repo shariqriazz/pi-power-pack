@@ -235,6 +235,7 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
         command,
         title: titleFrom(command, params.title),
         cwd: resolveCwd(ctx.cwd, params.working_dir),
+        disablePager: true,
       });
       modelOwned.add(terminal.id);
       starting.add(terminal.id);

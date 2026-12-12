@@ -33,6 +33,7 @@ export interface StartTerminalOptions {
   readonly cwd: string;
   readonly cols?: number;
   readonly rows?: number;
+  readonly disablePager?: boolean;
 }
 
 export interface TerminalReadResult {

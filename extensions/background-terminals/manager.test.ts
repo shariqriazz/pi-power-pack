@@ -39,6 +39,25 @@ test("runs a command in a PTY, captures output, and flushes a private full log",
   assert.equal(logPath ? fs.existsSync(logPath) : true, false);
 });
 
+test("unattended jobs bypass inherited pagers without changing manual terminals", async () => {
+  const manager = new TerminalManager({ ...process.env, PAGER: "less", GH_PAGER: "less", GIT_PAGER: "less" });
+  try {
+    for (const disablePager of [true, false]) {
+      const job = manager.start({
+        title: "pager",
+        cwd: process.cwd(),
+        command: 'printf "%s:%s:%s" "$PAGER" "$GH_PAGER" "$GIT_PAGER"',
+        disablePager,
+      });
+      const result = await waitForSettlement(manager, job.id);
+      assert.equal(result.snapshot.exitCode, 0);
+      assert.equal(result.text.trim(), disablePager ? "cat:cat:cat" : "less:less:less");
+    }
+  } finally {
+    await manager.dispose();
+  }
+});
+
 test("caps private logs while retaining the newest live output", async () => {
   const manager = new TerminalManager(process.env, { maxFullLogBytes: 128 });
   try {
