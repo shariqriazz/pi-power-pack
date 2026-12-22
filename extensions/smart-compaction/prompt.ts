@@ -216,14 +216,38 @@ function cleanExtractedUrl(rawUrl: string): string {
   return rawUrl.replace(/[`'",.;:!?)\]]+$/, "");
 }
 
-// Everything from the first appended state block on is regenerated on every
-// compaction, so it is never fed back to the model as part of a previous checkpoint.
-const APPENDED_STATE =
-  /\n\n<(?:read-files|touched-files|uncommitted-dirty-files|modified-lockfiles-and-assets|active-background-processes|running-subagents|uncommitted-diff|uncommitted-state-unavailable)\b/i;
+const APPENDED_STATE_TAGS = [
+  "read-files",
+  "touched-files",
+  "uncommitted-dirty-files",
+  "modified-lockfiles-and-assets",
+  "active-background-processes",
+  "running-subagents",
+  "uncommitted-diff",
+] as const;
+const APPENDED_UNAVAILABLE_TAIL = /\n\n<uncommitted-state-unavailable\s*\/>$/i;
+const APPENDED_CLOSE_TAIL = new RegExp(`</(${APPENDED_STATE_TAGS.join("|")})>$`, "i");
 
 /** A previous checkpoint without the state blocks appended after its model-written sections. */
 export function semanticSummary(summary: string): string {
-  return summary.split(APPENDED_STATE)[0]!.trim();
+  let text = summary.trimEnd();
+  while (true) {
+    if (APPENDED_UNAVAILABLE_TAIL.test(text)) {
+      text = text.replace(APPENDED_UNAVAILABLE_TAIL, "").trimEnd();
+      continue;
+    }
+    const closeMatch = text.match(APPENDED_CLOSE_TAIL);
+    if (!closeMatch) break;
+    const tag = closeMatch[1]!.toLowerCase();
+    const closeStart = text.length - closeMatch[0].length;
+    const openToken = `\n\n<${tag}>`;
+    const openIndex = text.toLowerCase().lastIndexOf(openToken, closeStart);
+    if (openIndex < 0) break;
+    const body = text.slice(openIndex + openToken.length, closeStart);
+    if (body.toLowerCase().includes(`</${tag}>`)) break;
+    text = text.slice(0, openIndex).trimEnd();
+  }
+  return text.trim();
 }
 
 export function extractProtectedFacts(messages: AgentMessage[], previousSummary?: string): string[] {

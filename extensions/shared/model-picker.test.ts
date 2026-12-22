@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Key } from "@earendil-works/pi-tui";
-import { buildModelPickerItems, ModelPickerComponent, type ModelPickerItem } from "../shared/model-picker.ts";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { buildModelPickerItems, ModelPickerComponent, type ModelPickerItem } from "./model-picker.ts";
 
 const dummyTheme = {
   fg: (_name: string, text: string) => text,
@@ -9,12 +9,12 @@ const dummyTheme = {
   bold: (text: string) => text,
 };
 
-function harness(items: ModelPickerItem[], currentModel?: string) {
+function harness(items: ModelPickerItem[], currentModel?: string, terminal = { rows: 24, columns: 80 }) {
   let finished: string | undefined | null = null;
   let renderRequests = 0;
 
   const tui = {
-    terminal: { rows: 24, columns: 80 },
+    terminal,
     requestRender: () => {
       renderRequests++;
     },
@@ -126,4 +126,41 @@ test("model picker keeps the selected item visible when scrolled mid-list", () =
   assert.match(output, /model-20/);
   assert.match(output, /↑ \d+ more/);
   assert.match(output, /↓ \d+ more/);
+});
+
+test("model picker scroll-boundary sweep preserves height, width, and selected-row visibility", () => {
+  const width = 72;
+  for (const rows of [12, 18, 24, 40]) {
+    for (const total of [0, 1, 2, 5, 6, 7, 12, 20, 40]) {
+      const items: ModelPickerItem[] = Array.from({ length: total }, (_, index) => ({
+        provider: "prov",
+        id: `m-${String(index).padStart(2, "0")}`,
+        contextWindow: 200_000,
+        reasoning: index % 2 === 0,
+      }));
+      if (total === 0) {
+        const h = harness(items, undefined, { rows, columns: width });
+        const lines = h.component.render(width);
+        assert.ok(lines.length <= rows, `rows=${rows} total=0 produced ${lines.length} lines`);
+        for (const line of lines) {
+          assert.ok(visibleWidth(line) <= width, `line exceeded width=${width}: ${visibleWidth(line)}`);
+        }
+        continue;
+      }
+      for (let selected = 0; selected < total; selected++) {
+        const withCurrent = items.map((item, idx) => ({ ...item, isCurrent: idx === selected }));
+        const h = harness(withCurrent, `prov/m-${String(selected).padStart(2, "0")}`, { rows, columns: width });
+        const lines = h.component.render(width);
+        assert.ok(lines.length <= rows, `rows=${rows} total=${total} selected=${selected}: ${lines.length} > ${rows}`);
+        for (const line of lines) {
+          assert.ok(visibleWidth(line) <= width, `line exceeded width=${width}: ${visibleWidth(line)}`);
+        }
+        const expectedId = `m-${String(selected).padStart(2, "0")}`;
+        assert.ok(
+          lines.some((line) => line.includes("❯") && line.includes(expectedId)),
+          `rows=${rows} total=${total} selected=${selected} missing selected row ${expectedId}`,
+        );
+      }
+    }
+  }
 });

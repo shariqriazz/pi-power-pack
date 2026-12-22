@@ -47,12 +47,17 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
       ui.setStatus(STATUS_KEY, `compact: ${modelLabel}`);
     };
 
+    let lastCompactionSummary: string | undefined;
+
     pi.on("session_start", (_event, ctx) => {
       ui = ctx.ui;
+      stuckAtTokens = undefined;
+      compactedSinceLastRequest = false;
+      lastCompactionSummary = undefined;
       updateStatus();
     });
 
-    const requests = captureRequests(pi);
+    const requests = captureRequests(pi, { observeContext: false });
 
     // Compacting stops the agent, and Pi starts a new run for any message that
     // asks for a turn (a background terminal's result, a subagent's report, any
@@ -66,6 +71,8 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
     let compactionRequestedAt: number | undefined;
     // Runs stopped while waiting; their messages are saved and answered once the agent resumes.
     let runsStoppedWhileWaiting = 0;
+    // Monotonic token so a superseded compaction's callbacks cannot clear a newer compaction's state.
+    let compactionToken = 0;
     const waitingToCompact = () =>
       compactionRequestedAt !== undefined && Date.now() - compactionRequestedAt < WAIT_TO_COMPACT_LIMIT_MS;
     let compactionInProgress: { done: Promise<void>; finish: () => void } | undefined;
@@ -100,6 +107,7 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
     });
     pi.on("session_compact_failed", () => {
       compactionRequestedAt = undefined;
+      thresholdCompactionPending = false;
       releaseRuns();
     });
 
@@ -116,7 +124,7 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
         const compaction = await runSmartCompaction({
           event,
           ctx,
-          config: { ...config, maxRequestBytes: maxRequestBytesForModel(config, ctx.model?.provider, ctx.model?.id) },
+          config,
           tools: () => pi.getAllTools(),
           ...(ctx.sessionManager?.getSessionId
             ? { cached: { request: requests.last(), sessionId: ctx.sessionManager.getSessionId() } }
@@ -125,8 +133,9 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
         });
         return { compaction };
       } catch (error) {
+        releaseRuns();
         if (event.signal.aborted) {
-          throw error;
+          return { cancel: true };
         }
         const message = error instanceof Error ? error.message : String(error);
         ctx.ui?.notify(`Smart Compaction failed: ${message}. Compaction cancelled to protect context.`, "error");
@@ -138,14 +147,26 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
       }
     });
 
-    // Set by every compaction, Pi's own included; read by the threshold's context hook.
+    // Set by every compaction, Pi's own included; read by the threshold hooks.
     let compactedSinceLastRequest = false;
     // Estimated tokens when a compaction could not bring the context under the
     // limit; the threshold waits until enough new history exists to summarize.
     let stuckAtTokens: number | undefined;
 
+    const resetThresholdState = () => {
+      stuckAtTokens = undefined;
+      compactedSinceLastRequest = false;
+      requests.forget();
+    };
+    pi.on("session_tree", () => {
+      resetThresholdState();
+      lastCompactionSummary = undefined;
+    });
+    pi.on("model_select", resetThresholdState);
+
     pi.on("session_compact", (event, ctx) => {
       releaseRuns();
+      thresholdCompactionPending = false;
       compactedSinceLastRequest = true;
       // The conversation the captured request repeated has just been replaced.
       requests.forget();
@@ -156,11 +177,27 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
           const sourceCharacters = Number(details.sourceCharacters ?? 0);
           const serializedCharacters = Number(details.serializedCharacters ?? 0);
           const durationMs = Number(details.durationMs ?? 0);
+          const structuredMessages = Number(details.structuredMessages ?? 0);
+          const chunkCount = Number(details.chunkCount ?? 0);
           const cached = details.cachedRequest as
-            { used?: boolean; cacheReadTokens?: number; inputTokens?: number } | undefined;
+            { used?: boolean; cacheReadTokens?: number; inputTokens?: number; reason?: string } | undefined;
           const cachedInput = (cached?.cacheReadTokens ?? 0) + (cached?.inputTokens ?? 0);
+          const cacheHitPct =
+            cached?.used && cachedInput > 0
+              ? `${Math.round(((cached.cacheReadTokens ?? 0) / cachedInput) * 100)}% read from cache`
+              : undefined;
+          const pathParts: string[] = [];
+          if (cached?.used) {
+            pathParts.push(`cached conversation${cacheHitPct ? ` (${cacheHitPct})` : ""}`);
+          } else {
+            pathParts.push(structuredMessages > 0 ? "structured tail" : "text transcript");
+            if (chunkCount > 1) pathParts.push(`${chunkCount} stretches`);
+            if (cached?.reason) pathParts.push(`cache skipped: ${cached.reason}`);
+          }
+          lastCompactionSummary = `${model} via ${pathParts.join("; ")}`;
+
           const reduction = cached?.used
-            ? ` · cached conversation${cachedInput > 0 ? `, ${Math.round(((cached.cacheReadTokens ?? 0) / cachedInput) * 100)}% read from cache` : ""}`
+            ? ` · cached conversation${cacheHitPct ? `, ${cacheHitPct}` : ""}`
             : sourceCharacters > 0 && serializedCharacters > 0
               ? ` · input ${Math.max(0, Math.round((1 - serializedCharacters / sourceCharacters) * 100))}% smaller`
               : "";
@@ -177,55 +214,65 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
         const customInstructions = text.startsWith("/compact ") ? text.slice(9).trim() : undefined;
         // Resume work this compaction interrupted, and answer messages that arrived
         // meanwhile; an idle /compact with nothing arriving stays idle.
+        const token = ++compactionToken;
         const interrupted = ctx.isIdle?.() === false;
-        const settle = () => {
-          compactionRequestedAt = undefined;
-          releaseRuns();
-          const resume = interrupted || runsStoppedWhileWaiting > 0;
-          runsStoppedWhileWaiting = 0;
-          if (resume) pi.sendUserMessage("Continue.", { deliverAs: "followUp" });
-        };
         runsStoppedWhileWaiting = 0;
         compactionRequestedAt = Date.now();
-        ctx.compact({ ...(customInstructions ? { customInstructions } : {}), onComplete: settle, onError: settle });
+        ctx.compact({
+          ...(customInstructions ? { customInstructions } : {}),
+          onComplete: () => {
+            if (token !== compactionToken) return;
+            compactionRequestedAt = undefined;
+            thresholdCompactionPending = false;
+            releaseRuns();
+            const resume = interrupted || runsStoppedWhileWaiting > 0;
+            runsStoppedWhileWaiting = 0;
+            if (resume) pi.sendUserMessage("Continue.", { deliverAs: "followUp" });
+          },
+          onError: (error) => {
+            if (token !== compactionToken) return;
+            compactionRequestedAt = undefined;
+            thresholdCompactionPending = false;
+            releaseRuns();
+            const stopped = runsStoppedWhileWaiting > 0;
+            runsStoppedWhileWaiting = 0;
+            // Do not auto-continue on user abort or failed-closed compaction;
+            // resume only when Pi had nothing left to compact.
+            if ((interrupted || stopped) && /nothing to compact|already compacted/i.test(error?.message ?? "")) {
+              pi.sendUserMessage("Continue.", { deliverAs: "followUp" });
+            }
+          },
+        });
         return { action: "handled" };
       }
       return { action: "continue" };
     });
 
     // Smart Compaction's optional threshold policy is an upper-bound safeguard.
-    // It runs from the context hook, where completed tool results are already in
-    // context, rather than from tool_result itself. ctx.compact() aborts the
-    // active run synchronously, before this hook returns, so the over-threshold
-    // request is cancelled rather than sent. Pi's native reserve-token threshold
-    // may still compact earlier. The size is the larger of the provider-reported
-    // usage and Pi's local estimate, so usage a provider misreports cannot hide
-    // growth; the optional byte ceiling catches requests that encrypted reasoning
-    // makes large in bytes but not in tokens. A request still over the limit
-    // right after a compaction cannot be helped by compacting again, so the
-    // threshold waits until the context is back under it instead of looping.
+    // Token-only checks run in `context` without JSON serialization; when a
+    // byte ceiling applies to the active model, evaluation runs in
+    // `context_with_system` strictly after `context` handlers such as
+    // `webp-images` and `task-list` have finalized message payloads.
+    // ctx.compact() aborts the active run synchronously, before the hook
+    // returns, so the over-threshold request is cancelled rather than sent.
     let thresholdCompactionPending = false;
-    pi.on("context", (event, ctx) => {
-      if (waitingToCompact()) {
-        // A run started while Pi waits for the agent to stop before compacting.
-        runsStoppedWhileWaiting++;
-        ctx.abort();
-        return;
-      }
-      if (!config.enabled || thresholdCompactionPending) return;
-      const size = measureMessages(event.messages ?? []);
+    const evaluateThresholds = (
+      messages: readonly Parameters<typeof measureMessages>[0][number][],
+      ctx: ExtensionContext,
+      byteCeiling: number | undefined,
+    ): { compacting?: true; trimmed?: ReturnType<typeof omitOldestImages> } | undefined => {
+      const size = measureMessages(messages, { includeBytes: byteCeiling !== undefined });
       const usage = ctx.getContextUsage();
       const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
       const threshold = compactionThresholdTokens(config, contextWindow);
       const tokens = Math.max(usage?.tokens ?? 0, size.tokens);
       const overTokens = threshold !== undefined && tokens >= threshold;
-      const byteCeiling = maxRequestBytesForModel(config, ctx.model?.provider, ctx.model?.id);
-      const overBytes = byteCeiling !== undefined && size.bytes >= byteCeiling;
+      const overBytes = byteCeiling !== undefined && size.bytes > byteCeiling;
       const justCompacted = compactedSinceLastRequest;
       compactedSinceLastRequest = false;
       if (!overTokens && !overBytes) {
         stuckAtTokens = undefined;
-        return;
+        return undefined;
       }
       if (justCompacted && stuckAtTokens === undefined) {
         stuckAtTokens = size.tokens;
@@ -239,17 +286,18 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
         // Recent images can exceed the byte ceiling while counting for little
         // in Pi's token estimate, so they survive compaction; this request
         // leaves out the oldest of them instead.
-        const trimmed =
-          overBytes && byteCeiling !== undefined ? omitOldestImages(event.messages, byteCeiling) : undefined;
-        return trimmed ? { messages: trimmed } : undefined;
+        const trimmed = overBytes && byteCeiling !== undefined ? omitOldestImages(messages, byteCeiling) : undefined;
+        return trimmed ? { trimmed } : undefined;
       }
       stuckAtTokens = undefined;
 
+      const token = ++compactionToken;
       thresholdCompactionPending = true;
       runsStoppedWhileWaiting = 0;
       compactionRequestedAt = Date.now();
       ctx.compact({
         onComplete: () => {
+          if (token !== compactionToken) return;
           runsStoppedWhileWaiting = 0;
           compactionRequestedAt = undefined;
           releaseRuns();
@@ -257,6 +305,7 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
           pi.sendUserMessage("Continue.", { deliverAs: "followUp" });
         },
         onError: (error) => {
+          if (token !== compactionToken) return;
           compactionRequestedAt = undefined;
           releaseRuns();
           thresholdCompactionPending = false;
@@ -267,11 +316,56 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
           // when runs were stopped while waiting so their messages get answered.
           const stopped = runsStoppedWhileWaiting > 0;
           runsStoppedWhileWaiting = 0;
-          if (stopped || /nothing to compact/i.test(error?.message ?? "")) {
+          if (stopped || /nothing to compact|already compacted/i.test(error?.message ?? "")) {
             pi.sendUserMessage("Continue.", { deliverAs: "followUp" });
           }
         },
       });
+      return { compacting: true };
+    };
+
+    pi.on("context", (event, ctx) => {
+      if (waitingToCompact()) {
+        // A run started while Pi waits for the agent to stop before compacting.
+        runsStoppedWhileWaiting++;
+        ctx.abort();
+        return;
+      }
+      if (!config.enabled || thresholdCompactionPending) return;
+      const byteCeiling = maxRequestBytesForModel(config, ctx.model?.provider, ctx.model?.id);
+      // When a byte ceiling applies, defer to `context_with_system` so post-`context`
+      // expansions (e.g. WebP -> PNG/JPEG) are measured before enforcing limits.
+      if (byteCeiling !== undefined) return;
+      evaluateThresholds(event.messages ?? [], ctx, undefined);
+    });
+
+    pi.on("context_with_system", (event, ctx) => {
+      const allMessages = event.messages ?? [];
+      if (waitingToCompact()) {
+        requests.observe(undefined);
+        return;
+      }
+      const byteCeiling = maxRequestBytesForModel(config, ctx.model?.provider, ctx.model?.id);
+      if (!config.enabled || thresholdCompactionPending || byteCeiling === undefined) {
+        requests.observe(allMessages);
+        return;
+      }
+      const visibleMessages = allMessages.filter((message) => message.role !== "system");
+      const outcome = evaluateThresholds(visibleMessages, ctx, byteCeiling);
+      if (outcome?.compacting) {
+        requests.observe(undefined);
+        return;
+      }
+      if (outcome?.trimmed) {
+        let visibleIndex = 0;
+        const nextMessages = allMessages.map((message) =>
+          message.role === "system" ? message : outcome.trimmed![visibleIndex++]!,
+        );
+        requests.observe(nextMessages);
+        return { messages: nextMessages };
+      }
+      requests.observe(allMessages);
+      return;
     });
 
     // Slash command: /compaction-model
@@ -392,6 +486,10 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
           const pattern = rawParts.length > 2 ? rawParts.slice(2).join(" ").trim() : "";
           if (pattern) {
             const rules = { ...(config.maxRequestBytesByModel ?? {}) };
+            const normalizedPattern = pattern.toLowerCase();
+            for (const existingKey of Object.keys(rules)) {
+              if (existingKey.toLowerCase() === normalizedPattern) delete rules[existingKey];
+            }
             if (value === "off") {
               rules[pattern] = null;
             } else {
@@ -440,8 +538,10 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
         }
 
         let resolvedInfo = "inherit";
+        let resolvedModelObj: { provider: string; id: string } | undefined;
         try {
           const { model, isFallback, fallbackReason } = resolveCompactionModel(cmdCtx, config.model);
+          resolvedModelObj = model;
           resolvedInfo = `${model.provider}/${model.id}`;
           if (isFallback) {
             resolvedInfo += ` (FALLBACK: ${fallbackReason})`;
@@ -466,6 +566,27 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
               ? `${(config.hardLimitTokens ?? 400_000).toLocaleString()} tokens`
               : `earliest of ${config.thresholdPercent ?? 95}% or ${(config.hardLimitTokens ?? 400_000).toLocaleString()} tokens`;
 
+        const formatByteLimit = (limit: number | undefined) =>
+          limit === undefined ? "off" : `${limit.toLocaleString()} bytes`;
+        const effectiveCeilings: string[] = [];
+        if (cmdCtx.model) {
+          const activeCeiling = maxRequestBytesForModel(config, cmdCtx.model.provider, cmdCtx.model.id);
+          effectiveCeilings.push(
+            `active (${cmdCtx.model.provider}/${cmdCtx.model.id}): ${formatByteLimit(activeCeiling)}`,
+          );
+        }
+        if (
+          resolvedModelObj &&
+          (!cmdCtx.model ||
+            resolvedModelObj.provider !== cmdCtx.model.provider ||
+            resolvedModelObj.id !== cmdCtx.model.id)
+        ) {
+          const compactionCeiling = maxRequestBytesForModel(config, resolvedModelObj.provider, resolvedModelObj.id);
+          effectiveCeilings.push(
+            `compaction (${resolvedModelObj.provider}/${resolvedModelObj.id}): ${formatByteLimit(compactionCeiling)}`,
+          );
+        }
+
         const status = [
           `Smart Compaction: ${config.enabled ? "ENABLED" : "DISABLED"}`,
           `Configured Model: ${config.model}`,
@@ -483,6 +604,8 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
                   .join(", ")}`
               : ""
           }`,
+          ...(effectiveCeilings.length > 0 ? [`Effective Byte Ceiling: ${effectiveCeilings.join("; ")}`] : []),
+          `Last Compaction: ${lastCompactionSummary ?? "none in this session"}`,
           "",
           "Commands:",
           "  /smart-compaction enable | disable",

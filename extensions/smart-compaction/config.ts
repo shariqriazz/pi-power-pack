@@ -46,22 +46,32 @@ export function compactionThresholdTokens(config: SmartCompactionConfig, context
   return percentLimit === undefined ? hardLimit : Math.min(percentLimit, hardLimit);
 }
 
-function byteCeilingRuleMatchesModel(pattern: string, providerId: string, modelId: string): boolean {
-  const normalizedPattern = pattern.toLowerCase();
-  const normalizedProvider = providerId.toLowerCase();
-  const normalizedModel = modelId.toLowerCase();
-  const slash = normalizedPattern.indexOf("/");
-  if (slash < 0) return normalizedPattern === normalizedProvider;
-  if (normalizedPattern.slice(0, slash) !== normalizedProvider) return false;
-  const modelPattern = normalizedPattern.slice(slash + 1);
-  if (!modelPattern.includes("*")) return modelPattern === normalizedModel;
-  const regex = new RegExp(
-    `^${modelPattern
-      .split("*")
-      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-      .join("[\\s\\S]*")}$`,
-  );
-  return regex.test(normalizedModel);
+/** Linear wildcard matcher supporting `*` (matches any sequence of characters, including `/`). */
+function globMatches(pattern: string, text: string): boolean {
+  let p = 0;
+  let t = 0;
+  let star = -1;
+  let match = 0;
+  while (t < text.length) {
+    if (p < pattern.length && pattern[p] === "*") {
+      star = p++;
+      match = t;
+    } else if (p < pattern.length && pattern[p] === text[t]) {
+      p++;
+      t++;
+    } else if (star >= 0) {
+      p = star + 1;
+      t = ++match;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.length && pattern[p] === "*") p++;
+  return p === pattern.length;
+}
+
+function normalizeByteCeiling(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
 }
 
 /**
@@ -76,36 +86,39 @@ export function maxRequestBytesForModel(
   modelId: string | undefined,
 ): number | undefined {
   const rules = config.maxRequestBytesByModel;
-  const fallback =
-    typeof config.maxRequestBytes === "number" && Number.isFinite(config.maxRequestBytes) && config.maxRequestBytes > 0
-      ? Math.floor(config.maxRequestBytes)
-      : undefined;
-  if (!rules || !providerId || !modelId) return fallback;
+  const fallback = normalizeByteCeiling(config.maxRequestBytes);
+  if (!rules || Array.isArray(rules) || !providerId || !modelId) return fallback;
   const normalizedProvider = providerId.toLowerCase();
-  const exactKey = `${normalizedProvider}/${modelId.toLowerCase()}`;
-  const globKeys: string[] = [];
-  let providerKey: string | undefined;
-  for (const key of Object.keys(rules)) {
-    const normalizedKey = key.toLowerCase();
+  const normalizedModel = modelId.toLowerCase();
+  const exactKey = `${normalizedProvider}/${normalizedModel}`;
+  let exactMatch: { value: number | null } | undefined;
+  let providerMatch: { value: number | null } | undefined;
+  const globs = new Map<string, number | null>();
+  for (const [key, value] of Object.entries(rules)) {
+    const normalizedKey = key.trim().toLowerCase();
+    if (!normalizedKey) continue;
     if (normalizedKey === exactKey) {
-      const value = rules[key];
-      return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
-    }
-    if (!normalizedKey.includes("/")) {
-      if (normalizedKey === normalizedProvider) providerKey = key;
+      exactMatch = { value };
       continue;
     }
     const slash = normalizedKey.indexOf("/");
+    if (slash < 0) {
+      if (normalizedKey === normalizedProvider) providerMatch = { value };
+      continue;
+    }
     if (normalizedKey.slice(0, slash) !== normalizedProvider) continue;
     const modelPattern = normalizedKey.slice(slash + 1);
     if (!modelPattern.includes("*")) continue;
-    if (byteCeilingRuleMatchesModel(key, providerId, modelId)) globKeys.push(key);
+    if (globMatches(modelPattern, normalizedModel)) {
+      globs.set(normalizedKey, value);
+    }
   }
-  globKeys.sort((a, b) => b.length - a.length);
-  for (const key of [...globKeys, ...(providerKey ? [providerKey] : [])]) {
-    const value = rules[key];
-    return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
+  if (exactMatch) return normalizeByteCeiling(exactMatch.value);
+  if (globs.size > 0) {
+    const best = [...globs.entries()].sort((a, b) => b[0].length - a[0].length)[0]!;
+    return normalizeByteCeiling(best[1]);
   }
+  if (providerMatch) return normalizeByteCeiling(providerMatch.value);
   return fallback;
 }
 
@@ -148,7 +161,9 @@ export function loadSmartCompactionConfig(file = smartCompactionConfigPath()): S
       ...(typeof raw.maxRequestBytes === "number" && Number.isFinite(raw.maxRequestBytes) && raw.maxRequestBytes > 0
         ? { maxRequestBytes: Math.floor(raw.maxRequestBytes) }
         : {}),
-      ...(raw.maxRequestBytesByModel && typeof raw.maxRequestBytesByModel === "object"
+      ...(raw.maxRequestBytesByModel &&
+      typeof raw.maxRequestBytesByModel === "object" &&
+      !Array.isArray(raw.maxRequestBytesByModel)
         ? {
             maxRequestBytesByModel: Object.fromEntries(
               Object.entries(raw.maxRequestBytesByModel).filter(

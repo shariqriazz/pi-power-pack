@@ -21,7 +21,7 @@ import {
   type SessionBeforeCompactEvent,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import type { SmartCompactionConfig } from "./config.ts";
+import { maxRequestBytesForModel, type SmartCompactionConfig } from "./config.ts";
 import { ACTIVE_TERMINALS, readSessionLines, RUNNING_SUBAGENTS, sessionKeyOf } from "../shared/session-published.ts";
 import { cachedInstruction, extendCapturedPayload, keptStart, messagesSince, type CapturedRequest } from "./cached.ts";
 import {
@@ -113,13 +113,25 @@ export function resolveCompactionModel(
     return { model: ctx.model, isInherited: true, isFallback: false };
   }
 
-  // Parse "provider/model" or modelId
+  const available = ctx.modelRegistry.getAvailable();
   let candidate: Model<Api> | undefined;
+  let unauthenticated = false;
   if (trimmed.includes("/")) {
     const [provider, ...rest] = trimmed.split("/");
-    candidate = ctx.modelRegistry.find(provider, rest.join("/"));
+    const modelId = rest.join("/");
+    candidate = available.find((m) => m.provider === provider && m.id === modelId);
+    if (!candidate) {
+      const found = ctx.modelRegistry.find?.(provider, modelId);
+      if (found) {
+        const hasAuth = (ctx.modelRegistry as { hasConfiguredAuth?: (model: Model<Api>) => boolean }).hasConfiguredAuth;
+        if (hasAuth && hasAuth.call(ctx.modelRegistry, found)) {
+          candidate = found;
+        } else {
+          unauthenticated = true;
+        }
+      }
+    }
   } else {
-    const available = ctx.modelRegistry.getAvailable();
     candidate = available.find((m) => m.id === trimmed || `${m.provider}/${m.id}` === trimmed);
   }
 
@@ -132,11 +144,17 @@ export function resolveCompactionModel(
       model: ctx.model,
       isInherited: true,
       isFallback: true,
-      fallbackReason: `Configured compaction model "${trimmed}" is unavailable in model registry.`,
+      fallbackReason: unauthenticated
+        ? `Configured compaction model "${trimmed}" has no configured authentication.`
+        : `Configured compaction model "${trimmed}" is unavailable in model registry.`,
     };
   }
 
-  throw new Error(`Configured compaction model "${trimmed}" was not found in model registry.`);
+  throw new Error(
+    unauthenticated
+      ? `Configured compaction model "${trimmed}" has no configured authentication.`
+      : `Configured compaction model "${trimmed}" was not found in model registry.`,
+  );
 }
 
 // The file lists carry over across compactions; keep only the most recently used paths so they stay bounded.
@@ -371,18 +389,24 @@ export async function getGitEngineeringState(cwd?: string, signal?: AbortSignal)
       .filter((file) => file.status !== "??")
       .map((file) => file.path)
       .slice(0, 250);
-    const stagedArgs = ["diff", "--cached", "--no-ext-diff", "--no-color", "--unified=2"];
-    const unstagedArgs = ["diff", "--no-ext-diff", "--no-color", "--unified=2"];
-    if (trackedCodePaths.length > 0) {
-      stagedArgs.push("--", ...trackedCodePaths);
-      unstagedArgs.push("--", ...trackedCodePaths);
-    } else {
-      stagedArgs.push("--", ":(exclude,top)**");
-      unstagedArgs.push("--", ":(exclude,top)**");
-    }
+    const runOptionalDiff = async (args: string[], label: string): Promise<string> => {
+      try {
+        return await runGit(root, args, signal);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return `[${label} diff omitted: ${error instanceof Error ? error.message : String(error)}]`;
+      }
+    };
     const [staged, unstaged, untracked] = await Promise.all([
-      runGit(root, stagedArgs, signal),
-      runGit(root, unstagedArgs, signal),
+      trackedCodePaths.length > 0
+        ? runOptionalDiff(
+            ["diff", "--cached", "--no-ext-diff", "--no-color", "--unified=2", "--", ...trackedCodePaths],
+            "Staged",
+          )
+        : Promise.resolve(""),
+      trackedCodePaths.length > 0
+        ? runOptionalDiff(["diff", "--no-ext-diff", "--no-color", "--unified=2", "--", ...trackedCodePaths], "Unstaged")
+        : Promise.resolve(""),
       readUntrackedPreviews(root, codeFiles, signal),
     ]);
     const sections = [
@@ -512,6 +536,8 @@ export function computeCompactionTokenCeiling(model: Model<Api>, config: SmartCo
   return modelMax;
 }
 
+const FATAL_HTTP_STATUS = /(?:^|\b(?:http|status(?:\s+code)?)\s*[:=]?\s*)(?:401|402|403)\b/;
+
 export function isFatalCompactionError(err: unknown): boolean {
   if (!err) return false;
   if (err instanceof DOMException && err.name === "AbortError") return true;
@@ -524,13 +550,11 @@ export function isFatalCompactionError(err: unknown): boolean {
     return false;
   }
   return (
-    msg.includes("401") ||
+    FATAL_HTTP_STATUS.test(msg) ||
     msg.includes("unauthorized") ||
     msg.includes("invalid_api_key") ||
     msg.includes("authentication") ||
-    msg.includes("403") ||
     msg.includes("forbidden") ||
-    msg.includes("402") ||
     msg.includes("insufficient_quota") ||
     msg.includes("billing")
   );
@@ -583,26 +607,33 @@ export interface SmartCompactionOutput {
 
 // Per-message sizes for one measuring pass. Pi clones messages for every context event, so entries
 // only hit within a call that measures the same objects again; they are not reused across requests.
-const messageSizes = new WeakMap<object, { tokens: number; bytes: number }>();
+const messageSizes = new WeakMap<object, { tokens: number; bytes?: number }>();
 
-/** Pi's local token estimate and the serialized byte size of `messages`. */
-export function measureMessages(messages: readonly AgentMessage[]): { tokens: number; bytes: number } {
+/** Pi's local token estimate and (when requested) the serialized byte size of `messages`. */
+export function measureMessages(
+  messages: readonly AgentMessage[],
+  options: { includeBytes?: boolean } = {},
+): { tokens: number; bytes: number } {
+  const includeBytes = options.includeBytes !== false;
   let tokens = 0;
   let bytes = 0;
   for (const message of messages) {
     let size = messageSizes.get(message);
     if (!size) {
+      size = { tokens: estimateTokens(message) };
+      messageSizes.set(message, size);
+    }
+    if (includeBytes && size.bytes === undefined) {
       let serialized = 0;
       try {
         serialized = Buffer.byteLength(JSON.stringify(message) ?? "");
       } catch {
         // Unserializable messages count only toward the token estimate.
       }
-      size = { tokens: estimateTokens(message), bytes: serialized };
-      messageSizes.set(message, size);
+      size.bytes = serialized;
     }
     tokens += size.tokens;
-    bytes += size.bytes;
+    if (includeBytes) bytes += size.bytes ?? 0;
   }
   return { tokens, bytes };
 }
@@ -730,18 +761,57 @@ const MIN_TRANSCRIPT_BUDGET_BYTES = 50_000;
 export function transcriptBudgetBytes(model: Model<Api>, config: SmartCompactionConfig): number {
   const window = model.contextWindow > 0 ? model.contextWindow : 200_000;
   const inputTokens = Math.max(0, window - computeCompactionTokenCeiling(model, config) - 16_000);
+  const modelMaxBytes = maxRequestBytesForModel(config, model.provider, model.id);
   const ceiling =
-    typeof config.maxRequestBytes === "number" && config.maxRequestBytes > 0
-      ? Math.min(REQUEST_MAX_BYTES, config.maxRequestBytes)
+    typeof modelMaxBytes === "number" && modelMaxBytes > 0
+      ? Math.min(REQUEST_MAX_BYTES, modelMaxBytes)
       : REQUEST_MAX_BYTES;
-  const bytes = Math.min(ceiling, inputTokens * TRANSCRIPT_BYTES_PER_TOKEN) - REQUEST_OVERHEAD_BYTES;
-  return Math.max(MIN_TRANSCRIPT_BUDGET_BYTES, bytes);
+  const byteRoom = ceiling - REQUEST_OVERHEAD_BYTES;
+  const tokenRoom = inputTokens * TRANSCRIPT_BYTES_PER_TOKEN;
+  return Math.max(MIN_TRANSCRIPT_BUDGET_BYTES, Math.min(byteRoom, tokenRoom));
+}
+
+function splitOversizedText(text: string, maxBytes: number): string[] {
+  const limit = Math.max(1, maxBytes);
+  if (Buffer.byteLength(text) <= limit) return [text];
+
+  const chunks: string[] = [];
+  let offset = 0;
+  while (offset < text.length) {
+    let low = 1;
+    let high = text.length - offset;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (Buffer.byteLength(text.slice(offset, offset + mid)) <= limit) {
+        low = mid;
+      } else {
+        high = mid - 1;
+      }
+    }
+    let end = offset + low;
+    if (end < text.length) {
+      const prev = text.charCodeAt(end - 1);
+      if (prev >= 0xd800 && prev <= 0xdbff) {
+        end = end - 1 > offset ? end - 1 : Math.min(text.length, end + 1);
+      }
+    }
+    if (end < text.length) {
+      const newline = text.lastIndexOf("\n", end - 1);
+      if (newline > offset) {
+        end = newline + 1;
+      }
+    }
+    const piece = text.slice(offset, end);
+    if (piece) chunks.push(piece.replace(/\n$/, ""));
+    offset = end;
+  }
+  return chunks.length > 0 ? chunks : [text];
 }
 
 /**
  * Consecutive stretches of whole messages whose transcript fits `budget`
  * bytes, oldest first. One stretch when everything fits; a single message
- * larger than the budget becomes its own stretch.
+ * larger than the budget is split along newline boundaries across stretches.
  */
 export function splitTranscript(
   parts: readonly TranscriptPart[],
@@ -753,7 +823,7 @@ export function splitTranscript(
   let current = { start: 0, end: 0, texts: [] as string[], bytes: 0 };
   let position = 0;
   while (position < parts.length) {
-    // All parts of one message stay in the same stretch.
+    // All parts of one message stay in the same stretch unless that message alone exceeds `budget`.
     const index = parts[position]!.index;
     const group: string[] = [];
     while (position < parts.length && parts[position]!.index === index) group.push(parts[position++]!.text);
@@ -762,6 +832,26 @@ export function splitTranscript(
       current.end = index;
       segments.push(current);
       current = { start: index, end: index, texts: [], bytes: 0 };
+    }
+    if (bytes > budget) {
+      const chunks = splitOversizedText(group.join(TRANSCRIPT_SEPARATOR), Math.max(1, budget - separator));
+      for (let chunkIndex = 0; chunkIndex < chunks.length - 1; chunkIndex++) {
+        const chunk = chunks[chunkIndex]!;
+        segments.push({
+          start: index,
+          end: index,
+          texts: [chunk],
+          bytes: Buffer.byteLength(chunk) + separator,
+        });
+      }
+      const lastChunk = chunks[chunks.length - 1]!;
+      current = {
+        start: index,
+        end: index,
+        texts: [lastChunk],
+        bytes: Buffer.byteLength(lastChunk) + separator,
+      };
+      continue;
     }
     current.texts.push(...group);
     current.bytes += bytes;
@@ -834,12 +924,14 @@ export async function runSmartCompaction(options: RunSmartCompactionOptions): Pr
   const { model: primaryModel, isInherited: primaryIsInherited } = resolveCompactionModel(ctx, config.model);
   const sessionModel = ctx.model;
 
+  const sessionMaxRequestBytes = maxRequestBytesForModel(config, sessionModel?.provider, sessionModel?.id);
+
   // With a request byte ceiling, the kept messages must fit within part of it.
-  const extendedCut = config.maxRequestBytes
+  const extendedCut = sessionMaxRequestBytes
     ? byteBoundedCut(
         branchEntries,
         preparation.firstKeptEntryId,
-        Math.floor(config.maxRequestBytes * KEPT_SHARE_OF_REQUEST_BYTES),
+        Math.floor(sessionMaxRequestBytes * KEPT_SHARE_OF_REQUEST_BYTES),
       )
     : undefined;
   const messagesToSummarize = [
@@ -856,13 +948,7 @@ export async function runSmartCompaction(options: RunSmartCompactionOptions): Pr
 
   const serialized = serializeConversationParts(messagesToSummarize);
   const conversationText = serialized.parts.map((part) => part.text).join(TRANSCRIPT_SEPARATOR);
-  const sourceCharacters = messagesToSummarize.reduce((total, message) => {
-    try {
-      return total + JSON.stringify(message).length;
-    } catch {
-      return total;
-    }
-  }, 0);
+  const sourceCharacters = measureMessages(messagesToSummarize).bytes;
   const previousSummary = preparation.previousSummary?.trim();
   const protectedFacts = extractProtectedFacts(messagesToSummarize, previousSummary);
 
@@ -957,7 +1043,7 @@ export async function runSmartCompaction(options: RunSmartCompactionOptions): Pr
           plan.model,
           options.tools?.() ?? [],
           instructions,
-          config.maxRequestBytes,
+          maxRequestBytesForModel(config, plan.model.provider, plan.model.id),
         );
         if (request) attempts.push({ plan, ...request });
       }
@@ -1010,10 +1096,13 @@ export async function runSmartCompaction(options: RunSmartCompactionOptions): Pr
         } catch (validationError) {
           // Structurally sound summaries that only drop protected facts are
           // kept as deterministic-repair candidates; structural defects cannot
-          // be repaired, so those leave no candidate behind.
+          // be repaired, so those leave no candidate behind. Never pass local
+          // validation errors through isFatalCompactionError (dropped SHAs,
+          // UUIDs, or URLs can contain "401"/"billing"/"authentication").
           const repairable = extractRepairableSummary(response);
           if (repairable !== undefined) repairCandidate = repairable;
-          throw validationError;
+          lastError = validationError instanceof Error ? validationError : new Error(String(validationError));
+          continue;
         }
         lastError = undefined;
         succeeded = attempt;
@@ -1087,9 +1176,9 @@ export async function runSmartCompaction(options: RunSmartCompactionOptions): Pr
     const sent = [...request.messages, ...since];
     const kept = keptStart(branchEntries, firstKeptEntryId, sent);
     if (!kept) return { reason: "the first kept message has no text to mark where the checkpoint ends" };
-    if (config.maxRequestBytes) {
+    if (sessionMaxRequestBytes) {
       const bytes = Buffer.byteLength(JSON.stringify(request.payload)) + measureMessages(since).bytes;
-      if (bytes >= config.maxRequestBytes) return { reason: "the conversation is over the request byte ceiling" };
+      if (bytes > sessionMaxRequestBytes) return { reason: "the conversation is over the request byte ceiling" };
     }
     const instruction = {
       role: "user",
@@ -1142,6 +1231,10 @@ export async function runSmartCompaction(options: RunSmartCompactionOptions): Pr
               if (typeof extended === "string") {
                 mismatch = extended;
                 throw new Error(`cached request mismatch: ${extended}`);
+              }
+              if (sessionMaxRequestBytes && Buffer.byteLength(JSON.stringify(extended)) > sessionMaxRequestBytes) {
+                mismatch = "the rebuilt request is over the request byte ceiling";
+                throw new Error(`cached request mismatch: ${mismatch}`);
               }
               return extended;
             },

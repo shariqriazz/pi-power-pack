@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { execFileSync } from "node:child_process";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -7,7 +6,13 @@ import * as path from "node:path";
 import * as os from "node:os";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Model, Api, AssistantMessage, Context } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionCommandContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  SessionBeforeCompactEvent,
+  SessionEntry,
+} from "@earendil-works/pi-coding-agent";
+import { extendCapturedPayload, keptStart, messagesSince, type CapturedRequest } from "./cached.ts";
 import {
   compactionThresholdTokens,
   loadSmartCompactionConfig,
@@ -16,35 +21,112 @@ import {
   type SmartCompactionConfig,
 } from "./config.ts";
 import {
+  buildStructuredContext,
+  byteBoundedCut,
   combineCompactionUsage,
   computeCompactionTokenCeiling,
-  extractPriorFileState,
   extractRepairableSummary,
   getDroppedProtectedFacts,
   getGitEngineeringState,
   isFatalCompactionError,
   isGeneratedOrLockfile,
+  measureMessages,
   modelKey,
+  omitOldestImages,
+  OMITTED_IMAGE_NOTE,
   parseGitStatusPorcelainV1Z,
   resolveCompactionModel,
   RETAINED_IDENTIFIERS_HEADING,
   runSmartCompaction,
+  splitTranscript,
+  transcriptBudgetBytes,
   validateSummaryOutput,
   validateSummaryText,
   withRetainedIdentifiers,
 } from "./engine.ts";
 import {
   cleanTerminalOutput,
+  collapseRepeatedParts,
   escapeXml,
   extractProtectedFacts,
   formatFileOperationsXml,
   RUNNING_SUBAGENTS_NOTE,
   sanitizeTagContent,
+  semanticSummary,
   serializeConversationForCompaction,
   truncateHeadAndTail,
 } from "./prompt.ts";
 import { createSmartCompactionExtension } from "./index.ts";
 import { selectStructuredTail, STRUCTURED_MAX_BYTES } from "./structured.ts";
+
+const DEFAULT_TEST_MODEL: Model<Api> = {
+  id: "session-model",
+  name: "Session Model",
+  provider: "session-provider",
+  api: "openai-responses",
+  contextWindow: 200_000,
+  maxTokens: 128_000,
+  reasoning: true,
+} as any;
+
+function makeCompactEvent(
+  overrides: {
+    messagesToSummarize?: AgentMessage[];
+    firstKeptEntryId?: string;
+    previousSummary?: string;
+    tokensBefore?: number;
+    fileOps?: { read?: Iterable<string>; written?: Iterable<string>; edited?: Iterable<string> };
+    branchEntries?: any[];
+    reason?: "manual" | "threshold" | "overflow";
+    signal?: AbortSignal;
+  } = {},
+): SessionBeforeCompactEvent {
+  return {
+    type: "session_before_compact",
+    preparation: {
+      firstKeptEntryId: overrides.firstKeptEntryId ?? "entry-1",
+      messagesToSummarize: overrides.messagesToSummarize ?? [{ role: "user", content: "Work", timestamp: Date.now() }],
+      turnPrefixMessages: [],
+      isSplitTurn: false,
+      tokensBefore: overrides.tokensBefore ?? 20_000,
+      previousSummary: overrides.previousSummary,
+      fileOps: {
+        read: new Set(overrides.fileOps?.read ?? []),
+        written: new Set(overrides.fileOps?.written ?? ["a.ts"]),
+        edited: new Set(overrides.fileOps?.edited ?? []),
+      } as any,
+      settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+    },
+    branchEntries: overrides.branchEntries ?? [],
+    reason: overrides.reason ?? "manual",
+    willRetry: false,
+    signal: overrides.signal ?? new AbortController().signal,
+  };
+}
+
+function makeTestRegistry(
+  complete: (model: Model<Api>, context: Context, options: any) => Promise<any>,
+  options: {
+    available?: Model<Api>[];
+    find?: (provider: string, id: string) => Model<Api> | undefined;
+    hasConfiguredAuth?: (model: Model<Api>) => boolean;
+  } = {},
+) {
+  const available = options.available ?? [DEFAULT_TEST_MODEL];
+  return {
+    find(provider: string, id: string) {
+      return options.find ? options.find(provider, id) : undefined;
+    },
+    getAvailable() {
+      return available;
+    },
+    ...(options.hasConfiguredAuth ? { hasConfiguredAuth: options.hasConfiguredAuth } : {}),
+    streamSimple(model: Model<Api>, context: Context, callOptions: any) {
+      return { result: () => complete(model, context, callOptions) };
+    },
+    complete,
+  };
+}
 
 function createTmpConfig(): { dir: string; file: string; cleanup: () => void } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-compaction-test-"));
@@ -579,44 +661,25 @@ describe("smart-compaction Git engineering state", () => {
 
 describe("smart-compaction 10-cycle dynamic retention test", () => {
   it("dynamically carries forward early negative constraints across 10 evolving cycles", async () => {
-    const dummyModel: Model<Api> = {
-      id: "session-model",
-      name: "Session Model",
-      provider: "session-provider",
-      api: "openai-responses",
-      maxTokens: 128000,
-      reasoning: true,
-    } as any;
-
     const CANARY_CONSTRAINT = "CRITICAL: Never modify legacy-auth.ts under any circumstance";
 
-    const mockRegistry = {
-      find() {
-        return undefined;
-      },
-      getAvailable() {
-        return [dummyModel];
-      },
-      streamSimple(m: any, c: any, o: any) {
-        return { result: () => (this as any).complete(m, c, o) };
-      },
-      async complete(_m: any, context: Context) {
-        const userPrompt = context.messages[0]?.content[0];
-        const promptText = typeof userPrompt === "object" && "text" in userPrompt ? userPrompt.text : "";
+    const mockRegistry = makeTestRegistry(async (_m, context) => {
+      const userPrompt = context.messages[0]?.content[0];
+      const promptText = typeof userPrompt === "object" && "text" in userPrompt ? userPrompt.text : "";
 
-        if (promptText.includes("<previous-summary>")) {
-          assert.ok(
-            promptText.includes(CANARY_CONSTRAINT),
-            "Submitted context to LLM did not contain previous canary constraint!",
-          );
-          const previous = promptText.slice(
-            promptText.indexOf("<previous-summary>"),
-            promptText.indexOf("</previous-summary>"),
-          );
-          assert.ok(!previous.includes("<touched-files>"), "appended state is regenerated, not fed back");
-        }
+      if (promptText.includes("<previous-summary>")) {
+        assert.ok(
+          promptText.includes(CANARY_CONSTRAINT),
+          "Submitted context to LLM did not contain previous canary constraint!",
+        );
+        const previous = promptText.slice(
+          promptText.indexOf("<previous-summary>"),
+          promptText.indexOf("</previous-summary>"),
+        );
+        assert.ok(!previous.includes("<touched-files>"), "appended state is regenerated, not fed back");
+      }
 
-        const dynamicSummary = `## 1. Primary Goal & Nuanced Intent
+      const dynamicSummary = `## 1. Primary Goal & Nuanced Intent
 - **Objective**: Multi-cycle task execution.
 - **Constraints & Preferences**: ${CANARY_CONSTRAINT}; strict TypeScript types; apiKey: fk-user-key-active.
 
@@ -643,22 +706,21 @@ describe("smart-compaction 10-cycle dynamic retention test", () => {
 - **Last State**: Turn completed.
 - **Next Concrete Step**: Continue next milestone.`;
 
-        return {
-          role: "assistant",
-          content: [{ type: "text", text: dynamicSummary }],
-          stopReason: "stop",
-          usage: {
-            input: 1000,
-            output: 500,
-            totalTokens: 1500,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-          },
-        };
-      },
-    };
+      return {
+        role: "assistant",
+        content: [{ type: "text", text: dynamicSummary }],
+        stopReason: "stop",
+        usage: {
+          input: 1000,
+          output: 500,
+          totalTokens: 1500,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+      };
+    });
 
     const ctx = {
-      model: dummyModel,
+      model: DEFAULT_TEST_MODEL,
       modelRegistry: mockRegistry as any,
       thinkingLevel: "medium" as const,
       cwd: process.cwd(),
@@ -674,27 +736,15 @@ describe("smart-compaction 10-cycle dynamic retention test", () => {
       const initialMessageContent =
         cycle === 1 ? `Initial prompt: build feature with constraint: ${CANARY_CONSTRAINT}` : `Continue cycle ${cycle}`;
 
-      const event: SessionBeforeCompactEvent = {
-        type: "session_before_compact",
-        preparation: {
-          firstKeptEntryId: `entry-cycle-${cycle}`,
-          messagesToSummarize: [{ role: "user", content: initialMessageContent, timestamp: Date.now() }],
-          turnPrefixMessages: [],
-          isSplitTurn: false,
-          tokensBefore: 40000,
-          previousSummary,
-          fileOps: {
-            read: new Set([readFile]),
-            written: new Set([modifiedFile]),
-            edited: new Set(),
-          } as any,
-          settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
-        },
+      const event = makeCompactEvent({
+        firstKeptEntryId: `entry-cycle-${cycle}`,
+        messagesToSummarize: [{ role: "user", content: initialMessageContent, timestamp: Date.now() }],
+        tokensBefore: 40_000,
+        previousSummary,
+        fileOps: { read: [readFile], written: [modifiedFile] },
         branchEntries,
         reason: "threshold",
-        willRetry: false,
-        signal: new AbortController().signal,
-      };
+      });
 
       const result = await runSmartCompaction({
         event,
@@ -730,58 +780,24 @@ describe("smart-compaction 10-cycle dynamic retention test", () => {
 
 describe("smart-compaction classified retry ladder", () => {
   it("aborts immediately on fatal auth errors without wasting retries", async () => {
-    const dummyModel: Model<Api> = {
-      id: "session-model",
-      name: "Session Model",
-      provider: "session-provider",
-      api: "openai-responses",
-      maxTokens: 128000,
-      reasoning: true,
-    } as any;
-
     let calls = 0;
-    const mockRegistry = {
-      find() {
-        return undefined;
-      },
-      getAvailable() {
-        return [dummyModel];
-      },
-      streamSimple(m: any, c: any, o: any) {
-        return { result: () => (this as any).complete(m, c, o) };
-      },
-      async complete() {
-        calls++;
-        throw new Error("HTTP 401: Unauthorized API key");
-      },
-    };
-
-    const ctx = {
-      model: dummyModel,
-      modelRegistry: mockRegistry as any,
-      thinkingLevel: "medium" as const,
-      cwd: process.cwd(),
-    };
-
-    const event: SessionBeforeCompactEvent = {
-      type: "session_before_compact",
-      preparation: {
-        firstKeptEntryId: "entry-1",
-        messagesToSummarize: [{ role: "user", content: "Work", timestamp: Date.now() }],
-        turnPrefixMessages: [],
-        isSplitTurn: false,
-        tokensBefore: 20000,
-        fileOps: { read: new Set(), written: new Set(["a.ts"]), edited: new Set() } as any,
-        settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
-      },
-      branchEntries: [],
-      reason: "manual",
-      willRetry: false,
-      signal: new AbortController().signal,
-    };
+    const mockRegistry = makeTestRegistry(async () => {
+      calls++;
+      throw new Error("HTTP 401: Unauthorized API key");
+    });
 
     await assert.rejects(
-      () => runSmartCompaction({ event, ctx, config: { version: 1, enabled: true, model: "inherit" } }),
+      () =>
+        runSmartCompaction({
+          event: makeCompactEvent(),
+          ctx: {
+            model: DEFAULT_TEST_MODEL,
+            modelRegistry: mockRegistry as any,
+            thinkingLevel: "medium" as const,
+            cwd: os.tmpdir(),
+          },
+          config: { version: 1, enabled: true, model: "inherit" },
+        }),
       /401/,
     );
     assert.equal(calls, 1, "Fatal error should not have triggered retry stages!");
@@ -789,64 +805,29 @@ describe("smart-compaction classified retry ladder", () => {
 
   it("retries the next stage when a stage times out without user cancellation", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    const dummyModel: Model<Api> = {
-      id: "session-model",
-      name: "Session Model",
-      provider: "session-provider",
-      api: "openai-responses",
-      maxTokens: 128000,
-      reasoning: true,
-    } as any;
     let attempts = 0;
     let firstCallStarted: () => void = () => {};
     const started = new Promise<void>((resolve) => {
       firstCallStarted = resolve;
     });
-    const mockRegistry = {
-      find() {
-        return undefined;
-      },
-      getAvailable() {
-        return [dummyModel];
-      },
-      streamSimple(m: any, c: any, o: any) {
-        return { result: () => (this as any).complete(m, c, o) };
-      },
-      async complete(_m: any, _c: any, options: any) {
-        attempts++;
-        if (attempts === 1) {
-          firstCallStarted();
-          await new Promise((_resolve, reject) => {
-            options.signal.addEventListener(
-              "abort",
-              () => reject(new DOMException("This operation was aborted", "AbortError")),
-              { once: true },
-            );
-          });
-        }
-        return { role: "assistant", content: [{ type: "text", text: VALID_SIX_SECTION_SUMMARY }], stopReason: "stop" };
-      },
-    };
-    const event: SessionBeforeCompactEvent = {
-      type: "session_before_compact",
-      preparation: {
-        firstKeptEntryId: "entry-1",
-        messagesToSummarize: [{ role: "user", content: "Work", timestamp: Date.now() }],
-        turnPrefixMessages: [],
-        isSplitTurn: false,
-        tokensBefore: 20000,
-        fileOps: { read: new Set(), written: new Set(["a.ts"]), edited: new Set() } as any,
-        settings: { enabled: true, reserveTokens: 0, keepRecentTokens: 20000 },
-      },
-      branchEntries: [],
-      reason: "manual",
-      willRetry: false,
-      signal: new AbortController().signal,
-    };
+    const mockRegistry = makeTestRegistry(async (_m, _c, options) => {
+      attempts++;
+      if (attempts === 1) {
+        firstCallStarted();
+        await new Promise((_resolve, reject) => {
+          options.signal.addEventListener(
+            "abort",
+            () => reject(new DOMException("This operation was aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      }
+      return { role: "assistant", content: [{ type: "text", text: VALID_SIX_SECTION_SUMMARY }], stopReason: "stop" };
+    });
     const pending = runSmartCompaction({
-      event,
+      event: makeCompactEvent(),
       ctx: {
-        model: dummyModel,
+        model: DEFAULT_TEST_MODEL,
         modelRegistry: mockRegistry as any,
         thinkingLevel: "medium" as const,
         cwd: os.tmpdir(),
@@ -861,71 +842,32 @@ describe("smart-compaction classified retry ladder", () => {
   });
 
   it("recovers from stage 1 length error by falling back to stage 2 without reasoning", async () => {
-    const dummyModel: Model<Api> = {
-      id: "session-model",
-      name: "Session Model",
-      provider: "session-provider",
-      api: "openai-responses",
-      maxTokens: 128000,
-      reasoning: true,
-    } as any;
-
     let attemptCount = 0;
-    const mockRegistry = {
-      find() {
-        return undefined;
-      },
-      getAvailable() {
-        return [dummyModel];
-      },
-      streamSimple(m: any, c: any, o: any) {
-        return { result: () => (this as any).complete(m, c, o) };
-      },
-      async complete(_m: any, _c: any, options: any) {
-        attemptCount++;
-        if (attemptCount === 1) {
-          return {
-            role: "assistant",
-            content: [{ type: "text", text: "Incomplete summary..." }],
-            stopReason: "length",
-          };
-        }
-        assert.equal(options.reasoning, undefined);
+    const mockRegistry = makeTestRegistry(async (_m, _c, options) => {
+      attemptCount++;
+      if (attemptCount === 1) {
         return {
           role: "assistant",
-          content: [{ type: "text", text: VALID_SIX_SECTION_SUMMARY }],
-          stopReason: "stop",
+          content: [{ type: "text", text: "Incomplete summary..." }],
+          stopReason: "length",
         };
-      },
-    };
-
-    const ctx = {
-      model: dummyModel,
-      modelRegistry: mockRegistry as any,
-      thinkingLevel: "medium" as const,
-      cwd: process.cwd(),
-    };
-
-    const event: SessionBeforeCompactEvent = {
-      type: "session_before_compact",
-      preparation: {
-        firstKeptEntryId: "entry-1",
-        messagesToSummarize: [{ role: "user", content: "Work", timestamp: Date.now() }],
-        turnPrefixMessages: [],
-        isSplitTurn: false,
-        tokensBefore: 20000,
-        fileOps: { read: new Set(), written: new Set(["a.ts"]), edited: new Set() } as any,
-        settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
-      },
-      branchEntries: [],
-      reason: "manual",
-      willRetry: false,
-      signal: new AbortController().signal,
-    };
+      }
+      assert.equal(options.reasoning, undefined);
+      return {
+        role: "assistant",
+        content: [{ type: "text", text: VALID_SIX_SECTION_SUMMARY }],
+        stopReason: "stop",
+      };
+    });
 
     const result = await runSmartCompaction({
-      event,
-      ctx,
+      event: makeCompactEvent(),
+      ctx: {
+        model: DEFAULT_TEST_MODEL,
+        modelRegistry: mockRegistry as any,
+        thinkingLevel: "medium" as const,
+        cwd: os.tmpdir(),
+      },
       config: { version: 1, enabled: true, model: "inherit" },
     });
 
@@ -945,61 +887,27 @@ describe("smart-compaction classified retry ladder", () => {
       registerCommand() {},
     } as any;
 
-    const extension = createSmartCompactionExtension({ configFile: file });
-    extension(mockPi);
-
-    const dummyModel: Model<Api> = {
-      id: "session-model",
-      name: "Session Model",
-      provider: "session-provider",
-      api: "openai-responses",
-      maxTokens: 128000,
-    } as any;
+    createSmartCompactionExtension({ configFile: file })(mockPi);
 
     const mockCtx: any = {
       hasUI: true,
-      model: dummyModel,
-      modelRegistry: {
-        getAvailable() {
-          return [dummyModel];
-        },
-        streamSimple(m: any, c: any, o: any) {
-          return { result: () => (this as any).complete(m, c, o) };
-        },
-        async complete() {
-          throw new Error("HTTP 500: Upstream timeout");
-        },
-      },
+      model: DEFAULT_TEST_MODEL,
+      modelRegistry: makeTestRegistry(async () => {
+        throw new Error("HTTP 500: Upstream timeout");
+      }),
       ui: {
         setStatus() {},
         notify(msg: string, type?: string) {
           notifications.push({ msg, type });
         },
       },
-      cwd: process.cwd(),
+      cwd: os.tmpdir(),
     };
 
     const beforeCompactHandler = eventHandlers.get("session_before_compact");
     assert.ok(beforeCompactHandler, "session_before_compact handler should be registered");
 
-    const event: SessionBeforeCompactEvent = {
-      type: "session_before_compact",
-      preparation: {
-        firstKeptEntryId: "entry-1",
-        messagesToSummarize: [{ role: "user", content: "Work", timestamp: Date.now() }],
-        turnPrefixMessages: [],
-        isSplitTurn: false,
-        tokensBefore: 20000,
-        fileOps: { read: new Set(), written: new Set(["a.ts"]), edited: new Set() } as any,
-        settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
-      },
-      branchEntries: [],
-      reason: "manual",
-      willRetry: false,
-      signal: new AbortController().signal,
-    };
-
-    const outcome = await beforeCompactHandler(event, mockCtx);
+    const outcome = await beforeCompactHandler(makeCompactEvent(), mockCtx);
     // Strict fail-closed: must return cancel: true rather than undefined (which would trigger fallback default compactor)
     assert.deepEqual(outcome, { cancel: true });
     assert.ok(
@@ -1350,18 +1258,16 @@ describe("smart-compaction running work per session", () => {
 });
 
 describe("smart-compaction case-insensitive byte ceilings and summarizer budget", () => {
-  it("matches mixed-case provider/model patterns and bounds transcriptBudgetBytes by maxRequestBytes", async () => {
-    const { maxRequestBytesForModel } = await import("./config.ts");
-    const { transcriptBudgetBytes } = await import("./engine.ts");
-    const config = {
-      version: 1 as const,
+  it("matches mixed-case provider/model patterns and bounds transcriptBudgetBytes per model", () => {
+    const config: SmartCompactionConfig = {
+      version: 1,
       enabled: true,
       model: "inherit",
       maxRequestBytes: 1_200_000,
       maxRequestBytesByModel: { "openrouter/qwen/*": 1_500_000 },
     };
     assert.equal(maxRequestBytesForModel(config, "openrouter", "Qwen/Qwen3-Coder"), 1_500_000);
-    const budget = transcriptBudgetBytes(
+    const qwenBudget = transcriptBudgetBytes(
       {
         provider: "openrouter",
         id: "Qwen/Qwen3-Coder",
@@ -1371,7 +1277,18 @@ describe("smart-compaction case-insensitive byte ceilings and summarizer budget"
       } as any,
       config,
     );
-    assert.ok(budget <= 1_000_000, `expected budget <= 1_000_000, got ${budget}`);
+    assert.equal(qwenBudget, 1_300_000);
+    const fallbackBudget = transcriptBudgetBytes(
+      {
+        provider: "anthropic",
+        id: "claude-opus-4-5",
+        api: "anthropic-messages",
+        contextWindow: 1_000_000,
+        maxTokens: 32_768,
+      } as any,
+      config,
+    );
+    assert.equal(fallbackBudget, 1_000_000);
     assert.equal(
       maxRequestBytesForModel(
         {
@@ -1390,8 +1307,7 @@ describe("smart-compaction case-insensitive byte ceilings and summarizer budget"
 });
 
 describe("smart-compaction invariants", () => {
-  it("omitOldestImages accounts for replacement note bytes in multi-image messages and strictly shrinks", async () => {
-    const { omitOldestImages, measureMessages, OMITTED_IMAGE_NOTE } = await import("./engine.ts");
+  it("omitOldestImages accounts for replacement note bytes in multi-image messages and strictly shrinks", () => {
     const noteBytes = Buffer.byteLength(JSON.stringify({ type: "text", text: OMITTED_IMAGE_NOTE }));
     // Counterexample: small image (slightly larger than note) followed by huge image in one message.
     const smallImg = { type: "image", mimeType: "image/png", data: "a".repeat(120) };
@@ -1444,8 +1360,7 @@ describe("smart-compaction invariants", () => {
     }
   });
 
-  it("selectStructuredTail trims to fit tool definitions and preserves start/model/tool invariants", async () => {
-    const { selectStructuredTail } = await import("./structured.ts");
+  it("selectStructuredTail trims to fit tool definitions and preserves start/model/tool invariants", () => {
     const targetModel = {
       provider: "anthropic",
       id: "claude-test",
@@ -1502,6 +1417,772 @@ describe("smart-compaction invariants", () => {
       if (msg.role === "assistant" && Array.isArray(msg.content)) {
         for (const b of msg.content) if (b.type === "toolCall") assert.ok(declared.has(b.name));
       }
+    }
+  });
+
+  it("DA-17: retries and repairs dropped facts containing 401/402/403/billing/authentication and anchors HTTP codes", async () => {
+    // Anchored HTTP status code check rejects millisecond durations / request IDs while keeping real HTTP errors fatal.
+    assert.equal(isFatalCompactionError(new Error("Upstream timed out after 1401ms")), false);
+    assert.equal(isFatalCompactionError(new Error("Trace req_40299 failed transiently")), false);
+    assert.equal(isFatalCompactionError(new Error("Port 4030 connection reset")), false);
+    assert.equal(isFatalCompactionError(new Error("HTTP 401: Unauthorized")), true);
+    assert.equal(isFatalCompactionError(new Error("status: 402 payment required")), true);
+    assert.equal(isFatalCompactionError(new Error("status code 403")), true);
+    assert.equal(isFatalCompactionError(new Error("403 Forbidden")), true);
+
+    const trickyFacts = [
+      "a1b2c3d4e5f60718293a4b5c6d7e8f90123401ab",
+      "40301234-1234-4012-89ab-402012345678",
+      "https://api.example.invalid/v1/billing/authentication/status",
+    ];
+    let attempts = 0;
+    const registry = makeTestRegistry(async () => {
+      attempts++;
+      return {
+        role: "assistant",
+        content: [{ type: "text", text: VALID_SIX_SECTION_SUMMARY }],
+        stopReason: "stop",
+      };
+    });
+    const result = await runSmartCompaction({
+      event: makeCompactEvent({
+        messagesToSummarize: [{ role: "user", content: `Track ${trickyFacts.join(" and ")}`, timestamp: Date.now() }],
+      }),
+      ctx: {
+        model: DEFAULT_TEST_MODEL,
+        modelRegistry: registry as any,
+        thinkingLevel: "medium" as const,
+        cwd: os.tmpdir(),
+      },
+      config: { version: 1, enabled: true, model: "inherit" },
+    });
+    assert.equal(attempts, 2, "must retry all stages rather than aborting fatally on attempt 1");
+    assert.equal(result.details?.retainedIdentifiersAppended, trickyFacts.length);
+    for (const fact of trickyFacts) {
+      assert.ok(result.summary.includes(fact), `expected repaired summary to include ${fact}`);
+    }
+  });
+
+  it("DA-18: avoids double-subtracting prompt overhead in transcriptBudgetBytes and enforces /compaction-model byte ceiling", async () => {
+    const noCap: SmartCompactionConfig = { version: 1, enabled: true, model: "inherit" };
+    assert.equal(
+      transcriptBudgetBytes(
+        {
+          provider: "openai-codex",
+          id: "gpt-6.2-astra",
+          api: "openai-responses",
+          contextWindow: 272_000,
+          maxTokens: 128_000,
+        } as any,
+        noCap,
+      ),
+      384_000,
+    );
+    assert.equal(
+      transcriptBudgetBytes(
+        {
+          provider: "anthropic",
+          id: "claude-opus-4-5",
+          api: "anthropic-messages",
+          contextWindow: 200_000,
+          maxTokens: 64_000,
+        } as any,
+        noCap,
+      ),
+      360_000,
+    );
+    assert.equal(
+      transcriptBudgetBytes(
+        {
+          provider: "openai",
+          id: "o3",
+          api: "openai-responses",
+          contextWindow: 200_000,
+          maxTokens: 100_000,
+        } as any,
+        noCap,
+      ),
+      252_000,
+    );
+    assert.equal(
+      transcriptBudgetBytes(
+        {
+          provider: "openai",
+          id: "gpt-4o",
+          api: "openai-responses",
+          contextWindow: 128_000,
+          maxTokens: 16_000,
+        } as any,
+        noCap,
+      ),
+      288_000,
+    );
+
+    // Session model is uncapped while /compaction-model has a strict per-model ceiling.
+    const uncappedSession: Model<Api> = {
+      id: "gpt-6.2-astra",
+      name: "Astra",
+      provider: "openai-codex",
+      api: "openai-responses",
+      contextWindow: 1_000_000,
+      maxTokens: 32_768,
+      reasoning: true,
+    } as any;
+    const cappedCompactor: Model<Api> = {
+      id: "factory/small-gateway",
+      name: "Capped Gateway",
+      provider: "cliproxy-responses",
+      api: "openai-responses",
+      contextWindow: 1_000_000,
+      maxTokens: 32_768,
+      reasoning: false,
+    } as any;
+
+    const sentPayloadBytes: number[] = [];
+    const registry = makeTestRegistry(
+      async (_model, context) => {
+        sentPayloadBytes.push(Buffer.byteLength(JSON.stringify(context)));
+        return { role: "assistant", content: [{ type: "text", text: VALID_SIX_SECTION_SUMMARY }], stopReason: "stop" };
+      },
+      { available: [uncappedSession, cappedCompactor] },
+    );
+
+    const bigMessages: AgentMessage[] = Array.from({ length: 12 }, (_, idx) => ({
+      role: "user",
+      content: `Turn ${idx}\n${"line of context payload ".repeat(3_500)}`,
+      timestamp: idx + 1,
+    }));
+
+    const result = await runSmartCompaction({
+      event: makeCompactEvent({ messagesToSummarize: bigMessages }),
+      ctx: {
+        model: uncappedSession,
+        modelRegistry: registry as any,
+        thinkingLevel: "off" as const,
+        cwd: os.tmpdir(),
+      },
+      config: {
+        version: 1,
+        enabled: true,
+        model: "cliproxy-responses/factory/small-gateway",
+        maxRequestBytesByModel: { "cliproxy-responses/factory/*": 400_000 },
+      },
+    });
+    assert.ok((result.details?.chunkCount ?? 1) > 1, "should split into stretches under /compaction-model ceiling");
+    for (const bytes of sentPayloadBytes) {
+      assert.ok(bytes < 400_000, `stretch payload ${bytes} exceeded /compaction-model ceiling 400_000`);
+    }
+
+    // buildStructuredContext respects explicit maxRequestBytes when smaller than REQUEST_MAX_BYTES.
+    const smallModel = { ...cappedCompactor, reasoning: true };
+    const structuredMsgs: any[] = [
+      { role: "user", content: "start", timestamp: 1 },
+      {
+        role: "assistant",
+        provider: smallModel.provider,
+        api: smallModel.api,
+        model: smallModel.id,
+        stopReason: "stop",
+        timestamp: 2,
+        content: [
+          { type: "thinking", thinking: "t", thinkingSignature: "sig-big" },
+          { type: "text", text: "x".repeat(300_000) },
+        ],
+      },
+    ];
+    assert.equal(buildStructuredContext(structuredMsgs, smallModel, [], "summarize", 260_000), undefined);
+  });
+
+  it("DA-30: semanticSummary strips only trailing appended XML blocks and resolveCompactionModel checks auth", () => {
+    const sha = "0123456789abcdef0123456789abcdef01234567";
+    const bodyWithQuotedTag = [
+      "## 3. Code Changes",
+      "Mentioned format example:",
+      "",
+      "<touched-files>",
+      "example.ts",
+      "</touched-files>",
+      "",
+      `## 6. Resume Anchor\nCommit ${sha}`,
+    ].join("\n");
+    const trailing = formatFileOperationsXml({
+      readFiles: ["src/a.ts"],
+      touchedModifiedFiles: ["src/b.ts"],
+      dirtyStateAvailable: false,
+    });
+    const stripped = semanticSummary(`${bodyWithQuotedTag}${trailing}`);
+    assert.equal(stripped, bodyWithQuotedTag);
+    assert.ok(extractProtectedFacts([], `${bodyWithQuotedTag}${trailing}`).includes(sha));
+    assert.equal(semanticSummary(bodyWithQuotedTag), bodyWithQuotedTag);
+
+    const unauthModel: Model<Api> = { ...DEFAULT_TEST_MODEL, provider: "anthropic", id: "claude-sonnet-4-5" };
+    const resolved = resolveCompactionModel(
+      {
+        model: DEFAULT_TEST_MODEL,
+        modelRegistry: {
+          getAvailable: () => [DEFAULT_TEST_MODEL],
+          find: (p: string, id: string) => (p === "anthropic" && id === "claude-sonnet-4-5" ? unauthModel : undefined),
+          hasConfiguredAuth: () => false,
+        } as any,
+      },
+      "anthropic/claude-sonnet-4-5",
+    );
+    assert.equal(resolved.model, DEFAULT_TEST_MODEL);
+    assert.equal(resolved.isFallback, true);
+    assert.match(resolved.fallbackReason ?? "", /authentication/i);
+  });
+
+  it("DA-04 & DA-32: enforces byte ceiling in context_with_system preserving system messages and skips JSON.stringify when uncapped", () => {
+    const { file, cleanup } = createTmpConfig();
+    try {
+      const handlers = new Map<string, any>();
+      const commands = new Map<string, any>();
+      const notifications: Array<{ msg: string; type?: string }> = [];
+      const mockPi: ExtensionAPI = {
+        on(name: string, handler: any) {
+          handlers.set(name, handler);
+        },
+        registerCommand(name: string, cmd: any) {
+          commands.set(name, cmd);
+        },
+        sendUserMessage() {},
+      } as any;
+
+      createSmartCompactionExtension({ configFile: file })(mockPi);
+      const contextHandler = handlers.get("context");
+      const contextWithSystemHandler = handlers.get("context_with_system");
+      const compactHandler = handlers.get("session_compact");
+      const statusCmd = commands.get("smart-compaction");
+
+      // Uncapped model: context hook must skip JSON.stringify completely.
+      let serialized = false;
+      const poisonMsg: any = {
+        role: "user",
+        content: [{ type: "text", text: "short" }],
+        timestamp: 1,
+        toJSON() {
+          serialized = true;
+          return { role: "user", content: "short", timestamp: 1 };
+        },
+      };
+      contextHandler(
+        { messages: [poisonMsg] },
+        {
+          model: DEFAULT_TEST_MODEL,
+          getContextUsage: () => ({ tokens: 100, contextWindow: 200_000 }),
+          compact() {
+            throw new Error("should not compact");
+          },
+        },
+      );
+      assert.equal(serialized, false, "uncapped model should not JSON.stringify messages in context hook");
+
+      // Configure per-model byte ceiling via CLI, then verify case-variant overwrite clears shadowing rule.
+      const cmdCtx: any = {
+        model: { provider: "openrouter", id: "Qwen/Qwen3-Coder" },
+        modelRegistry: { getAvailable: () => [{ provider: "openrouter", id: "Qwen/Qwen3-Coder" }] },
+        ui: {
+          notify(msg: string, type?: string) {
+            notifications.push({ msg, type });
+          },
+        },
+      };
+      statusCmd.handler("max-bytes 4000 openrouter/qwen/*", cmdCtx);
+      assert.equal(maxRequestBytesForModel(loadSmartCompactionConfig(file), "openrouter", "Qwen/Qwen3-Coder"), 4000);
+
+      // Simulate just-compacted state so overBytes trims oldest image in context_with_system while preserving system msg.
+      compactHandler({ fromExtension: false, compactionEntry: {} }, { ui: cmdCtx.ui });
+      const systemMsg: any = { role: "system", content: "You are helpful.", timestamp: 0 };
+      const midSystemMsg: any = { role: "system", content: "effort=high", timestamp: 2 };
+      const bigImageMsg: any = {
+        role: "user",
+        timestamp: 1,
+        content: [
+          { type: "text", text: "look" },
+          { type: "image", mimeType: "image/png", data: "A".repeat(6_000) },
+        ],
+      };
+      // `context` defers when byteCeiling is active (does not trim or compact yet).
+      let compactCalled = false;
+      const contextRes = contextHandler(
+        { messages: [bigImageMsg] },
+        {
+          model: { provider: "openrouter", id: "Qwen/Qwen3-Coder", contextWindow: 200_000 },
+          getContextUsage: () => ({ tokens: 100, contextWindow: 200_000 }),
+          compact() {
+            compactCalled = true;
+          },
+        },
+      );
+      assert.equal(contextRes, undefined);
+      assert.equal(compactCalled, false);
+
+      // `context_with_system` runs after webp-images and trims oldest image while preserving system messages in place.
+      const cwsRes = contextWithSystemHandler(
+        { messages: [systemMsg, bigImageMsg, midSystemMsg] },
+        {
+          model: { provider: "openrouter", id: "Qwen/Qwen3-Coder", contextWindow: 200_000 },
+          getContextUsage: () => ({ tokens: 100, contextWindow: 200_000 }),
+          ui: cmdCtx.ui,
+          compact() {
+            compactCalled = true;
+          },
+        },
+      );
+      assert.ok(cwsRes?.messages, "expected trimmed messages from context_with_system");
+      assert.equal(cwsRes.messages[0], systemMsg, "leading system message must remain at index 0");
+      assert.equal(cwsRes.messages[2], midSystemMsg, "mid-transcript system message must stay in place");
+      assert.equal(cwsRes.messages[1].content[1].text, OMITTED_IMAGE_NOTE);
+
+      // Exact boundary equality (size.bytes === byteCeiling) is not over the ceiling (aligned with omitOldestImages).
+      const exactMsg: any = { role: "user", content: "exact-fit", timestamp: 3 };
+      const exactBytes = measureMessages([exactMsg]).bytes;
+      statusCmd.handler(`max-bytes ${exactBytes} openrouter/Qwen/*`, cmdCtx);
+      const exactRes = contextWithSystemHandler(
+        { messages: [systemMsg, exactMsg] },
+        {
+          model: { provider: "openrouter", id: "Qwen/Qwen3-Coder", contextWindow: 200_000 },
+          getContextUsage: () => ({ tokens: 10, contextWindow: 200_000 }),
+          ui: cmdCtx.ui,
+          compact() {
+            compactCalled = true;
+          },
+        },
+      );
+      assert.equal(exactRes, undefined);
+      assert.equal(compactCalled, false);
+
+      // Overwrite with mixed-case pattern `off openrouter/Qwen/*`: old lowercase key must be deleted, disabling ceiling.
+      statusCmd.handler("max-bytes off openrouter/Qwen/*", cmdCtx);
+      const updated = loadSmartCompactionConfig(file);
+      assert.deepEqual(Object.keys(updated.maxRequestBytesByModel ?? {}), ["openrouter/Qwen/*"]);
+      assert.equal(maxRequestBytesForModel(updated, "openrouter", "Qwen/Qwen3-Coder"), undefined);
+
+      // Status displays effective byte ceiling and last compaction path/reason.
+      compactHandler(
+        {
+          fromExtension: true,
+          compactionEntry: {
+            details: {
+              customCompactor: "smart-compaction",
+              resolvedModel: "openrouter/Qwen/Qwen3-Coder",
+              cachedRequest: { used: false, reason: "no request in this session to repeat" },
+            },
+          },
+        },
+        { ui: cmdCtx.ui },
+      );
+      notifications.length = 0;
+      statusCmd.handler("", cmdCtx);
+      const statusText = notifications.at(-1)?.msg ?? "";
+      assert.match(statusText, /Effective Byte Ceiling: active \(openrouter\/Qwen\/Qwen3-Coder\): off/);
+      assert.match(statusText, /Last Compaction:.*cache skipped: no request in this session to repeat/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("DA-31: returns { cancel: true } on abort, holds runs, guards overlapping /compact, and resets threshold state", async () => {
+    const { file, cleanup } = createTmpConfig();
+    try {
+      const handlers = new Map<string, any>();
+      const sentMessages: Array<{ content: unknown; options: unknown }> = [];
+      const notifications: Array<{ msg: string; type?: string }> = [];
+      const mockPi: ExtensionAPI = {
+        on(name: string, handler: any) {
+          handlers.set(name, handler);
+        },
+        registerCommand() {},
+        sendUserMessage(content: unknown, options: unknown) {
+          sentMessages.push({ content, options });
+        },
+      } as any;
+      createSmartCompactionExtension({ configFile: file })(mockPi);
+
+      // 1. Aborted session_before_compact returns { cancel: true } cleanly without throwing or error banner.
+      const abortController = new AbortController();
+      abortController.abort(new DOMException("Aborted by user", "AbortError"));
+      const beforeCompact = handlers.get("session_before_compact");
+      const abortOutcome = await beforeCompact(makeCompactEvent({ signal: abortController.signal }), {
+        hasUI: true,
+        model: DEFAULT_TEST_MODEL,
+        modelRegistry: makeTestRegistry(async () => ({ role: "assistant", content: [], stopReason: "stop" })),
+        ui: {
+          setStatus() {},
+          notify(msg: string, type?: string) {
+            notifications.push({ msg, type });
+          },
+        },
+        cwd: os.tmpdir(),
+      });
+      assert.deepEqual(abortOutcome, { cancel: true });
+      assert.equal(notifications.length, 0, "user abort must not emit failure error toast");
+
+      // 2. Manual /compact: onError for abort/cancel does NOT send Continue.; overlapping /compact token guards hold state.
+      const inputHandler = handlers.get("input");
+      const compactCalls: any[] = [];
+      const compactCtx: any = {
+        isIdle: () => false,
+        compact(opts: any) {
+          compactCalls.push(opts);
+        },
+      };
+      inputHandler({ text: "/compact" }, compactCtx);
+      inputHandler({ text: "/compact" }, compactCtx);
+      assert.equal(compactCalls.length, 2);
+
+      // Start holding runs via session_before_compact (config disabled returns undefined while hold stays active).
+      saveSmartCompactionConfig({ version: 1, enabled: false, model: "inherit" }, file);
+      const ext2Handlers = new Map<string, any>();
+      createSmartCompactionExtension({ configFile: file })({
+        on(name: string, handler: any) {
+          ext2Handlers.set(name, handler);
+        },
+        registerCommand() {},
+        sendUserMessage() {},
+      } as any);
+      await ext2Handlers.get("session_before_compact")(makeCompactEvent(), {
+        hasUI: false,
+        model: DEFAULT_TEST_MODEL,
+        modelRegistry: makeTestRegistry(async () => ({})),
+      });
+      let released = false;
+      const waiter = ext2Handlers
+        .get("before_agent_start")()
+        .then(() => {
+          released = true;
+        });
+      await Promise.resolve();
+      assert.equal(released, false, "before_agent_start must hold while compaction is in progress");
+      ext2Handlers.get("session_compact")({ fromExtension: false, compactionEntry: {} }, {});
+      await waiter;
+      assert.equal(released, true, "session_compact must release held runs");
+
+      // Superseded /compact #1 onError must be ignored; #2 onError ("Compaction cancelled") must NOT send Continue.
+      compactCalls[0].onError(new Error("Already compacted"));
+      assert.equal(sentMessages.length, 0, "superseded compaction callback must be ignored");
+      compactCalls[1].onError(new Error("Compaction cancelled"));
+      assert.equal(sentMessages.length, 0, "aborted/cancelled /compact must not send Continue.");
+
+      // Active /compact hitting "Already compacted" while interrupting work resumes with Continue.
+      inputHandler({ text: "/compact" }, compactCtx);
+      compactCalls[2].onError(new Error("Already compacted"));
+      assert.equal(sentMessages.length, 1);
+      assert.equal(sentMessages[0]?.content, "Continue.");
+
+      // 3. Threshold onError matches "Already compacted" and session_tree/model_select resets stuckAtTokens.
+      sentMessages.length = 0;
+      const thresholdCompactCalls: any[] = [];
+      const contextHandler = handlers.get("context");
+      const overCtx: any = {
+        model: DEFAULT_TEST_MODEL,
+        getContextUsage: () => ({ tokens: 410_000, contextWindow: 1_000_000 }),
+        ui: { notify() {} },
+        compact(opts: any) {
+          thresholdCompactCalls.push(opts);
+        },
+      };
+      contextHandler({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, overCtx);
+      assert.equal(thresholdCompactCalls.length, 1);
+      thresholdCompactCalls[0].onError(new Error("Already compacted"));
+      assert.equal(sentMessages.length, 1, "threshold onError must resume on Already compacted");
+
+      // Next call enters stuck state (does not compact again).
+      contextHandler({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, overCtx);
+      assert.equal(thresholdCompactCalls.length, 1);
+      // model_select resets stuckAtTokens so next over-threshold request compacts again.
+      handlers.get("model_select")();
+      contextHandler({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, overCtx);
+      assert.equal(thresholdCompactCalls.length, 2);
+      thresholdCompactCalls[1].onComplete();
+      // session_tree also resets compactedSinceLastRequest / stuckAtTokens.
+      handlers.get("session_tree")();
+      contextHandler({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, overCtx);
+      assert.equal(thresholdCompactCalls.length, 3);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("P-08: cached.ts (extendCapturedPayload, messagesSince, keptStart) and summarizeFromCache payload byte cap", async () => {
+    const capturedPayload = {
+      model: "claude-opus-4-5",
+      max_tokens: 8192,
+      system: "sys",
+      extra_header_field: "preserved",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "first", cache_control: { type: "ephemeral" } }] },
+        { role: "assistant", content: [{ type: "text", text: "reply" }] },
+        { role: "system", content: "effort: high" },
+      ],
+    };
+
+    // Valid extension: cache_control moved, max_tokens changed, missing top-level field restored, trailing effort moved.
+    const extended = extendCapturedPayload(capturedPayload, {
+      model: "claude-opus-4-5",
+      max_tokens: 32_768,
+      system: "sys",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "first" }] },
+        { role: "assistant", content: [{ type: "text", text: "reply", cache_control: { type: "ephemeral" } }] },
+        { role: "user", content: [{ type: "text", text: "checkpoint request" }] },
+      ],
+    });
+    assert.ok(typeof extended === "object" && extended !== null);
+    assert.equal((extended as any).extra_header_field, "preserved");
+
+    // Prefix mutation rejected with diagnostic string.
+    const mutated = extendCapturedPayload(capturedPayload, {
+      model: "claude-opus-4-5",
+      system: "sys",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "CHANGED" }] },
+        { role: "assistant", content: [{ type: "text", text: "reply" }] },
+        { role: "user", content: [{ type: "text", text: "checkpoint" }] },
+      ],
+    });
+    assert.equal(typeof mutated, "string");
+    assert.match(mutated as string, /message 0 differs/);
+
+    // Non-extended list rejected.
+    const shorter = extendCapturedPayload(capturedPayload, {
+      model: "claude-opus-4-5",
+      system: "sys",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "first" }] },
+        { role: "assistant", content: [{ type: "text", text: "reply" }] },
+      ],
+    });
+    assert.match(String(shorter), /not longer/);
+
+    // messagesSince and keptStart against real SessionEntry projections.
+    const m1 = { role: "user", content: "alpha prompt", timestamp: 100 } as AgentMessage;
+    const m2 = {
+      role: "assistant",
+      content: [{ type: "text", text: "repeat opening" }],
+      timestamp: 200,
+    } as AgentMessage;
+    const m3 = { role: "user", content: "repeat opening", timestamp: 300 } as AgentMessage;
+    const branchEntries: SessionEntry[] = [
+      { type: "message", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: m1 } as any,
+      { type: "message", id: "e2", parentId: "e1", timestamp: "2026-01-01T00:00:01.000Z", message: m2 } as any,
+      { type: "message", id: "e3", parentId: "e2", timestamp: "2026-01-01T00:00:02.000Z", message: m3 } as any,
+    ];
+    const req: CapturedRequest = {
+      messages: [
+        { role: "system", content: "sys", timestamp: 0 } as any,
+        m1,
+        { role: "custom", customType: "ephemeral", content: "injected", timestamp: 150 } as any,
+      ],
+      payload: { messages: [{ role: "user", content: "alpha prompt" }] },
+      model: DEFAULT_TEST_MODEL,
+      at: Date.now(),
+    };
+    const since = messagesSince(branchEntries, req);
+    assert.ok(Array.isArray(since));
+    assert.equal(since.length, 2);
+    const kept = keptStart(branchEntries, "e2", [...req.messages, ...since]);
+    assert.deepEqual(kept, { text: "repeat opening", fromEnd: 2, count: 2 });
+
+    // Branch rewrite returns diagnostic string.
+    const missing = messagesSince(
+      [
+        {
+          type: "message",
+          id: "e9",
+          parentId: null,
+          timestamp: "2026-01-01T00:00:00.000Z",
+          message: { role: "user", content: "other", timestamp: 999 },
+        } as any,
+      ],
+      req,
+    );
+    assert.equal(typeof missing, "string");
+
+    // summarizeFromCache rejects rebuilt extended payload exceeding maxRequestBytes in onPayload and falls back to transcript.
+    let cachedAttempted = false;
+    let transcriptFallbackRan = false;
+    const registry = makeTestRegistry(async (_m, _ctx, opts) => {
+      if (opts.onPayload) {
+        cachedAttempted = true;
+        opts.onPayload({
+          messages: [
+            { role: "user", content: "alpha prompt" },
+            { role: "user", content: "x".repeat(600) },
+          ],
+        });
+      } else {
+        transcriptFallbackRan = true;
+      }
+      return { role: "assistant", content: [{ type: "text", text: VALID_SIX_SECTION_SUMMARY }], stopReason: "stop" };
+    });
+    const res = await runSmartCompaction({
+      event: makeCompactEvent({
+        firstKeptEntryId: "e2",
+        messagesToSummarize: [m1],
+        branchEntries,
+      }),
+      ctx: {
+        model: DEFAULT_TEST_MODEL,
+        modelRegistry: registry as any,
+        thinkingLevel: "off" as const,
+        cwd: os.tmpdir(),
+      },
+      config: { version: 1, enabled: true, model: "inherit", maxRequestBytes: 500 },
+      cached: { request: req, sessionId: "sess-1" },
+    });
+    assert.equal(cachedAttempted, true);
+    assert.equal(transcriptFallbackRan, true);
+    assert.equal(res.details?.cachedRequest?.used, false);
+    assert.match(
+      res.details?.cachedRequest && !res.details.cachedRequest.used ? res.details.cachedRequest.reason : "",
+      /byte ceiling/,
+    );
+  });
+
+  it("P-08: byteBoundedCut, splitTranscript (including oversized single messages), collapseRepeatedParts, and config invariants", () => {
+    // 1. splitTranscript splits a single oversized message along newline boundaries across stretches.
+    const bigLines = Array.from({ length: 20 }, (_, i) => `line-${String(i).padStart(2, "0")}-${"z".repeat(40)}`).join(
+      "\n",
+    );
+    const splitSingle = splitTranscript([{ index: 0, text: bigLines }], 1, 220);
+    assert.ok(
+      splitSingle.length > 3,
+      `expected oversized single message to split into >3 stretches, got ${splitSingle.length}`,
+    );
+    for (const seg of splitSingle) {
+      assert.ok(Buffer.byteLength(seg.text) <= 220, `stretch exceeded budget: ${Buffer.byteLength(seg.text)}`);
+    }
+    assert.equal(splitSingle[0]!.start, 0);
+    assert.equal(splitSingle.at(-1)!.end, 1);
+    assert.equal(splitSingle.map((s) => s.text).join("\n"), bigLines);
+
+    // Deterministic seeded property over multi-message transcripts.
+    let seed = 0x51a7c0de;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    for (let trial = 0; trial < 30; trial++) {
+      const count = 1 + (next() % 8);
+      const parts = Array.from({ length: count }, (_, idx) => ({
+        index: idx,
+        text: Array.from({ length: 1 + (next() % 6) }, () => "w".repeat(10 + (next() % 60))).join("\n"),
+      }));
+      const budget = 120 + (next() % 200);
+      const segments = splitTranscript(parts, count, budget);
+      assert.ok(segments.length >= 1);
+      assert.equal(segments[0]!.start, 0);
+      assert.equal(segments.at(-1)!.end, count);
+      for (let i = 0; i < segments.length; i++) {
+        assert.ok(segments[i]!.start <= segments[i]!.end);
+        if (i > 0) assert.ok(segments[i]!.start >= segments[i - 1]!.end);
+      }
+    }
+
+    // 2. collapseRepeatedParts keeps first occurrence + repeat count + last UTC minute, preserving order.
+    const collapsed = collapseRepeatedParts([
+      { index: 0, text: "A", timestamp: Date.UTC(2026, 0, 1, 10, 0) },
+      { index: 1, text: "B", timestamp: Date.UTC(2026, 0, 1, 10, 1) },
+      { index: 2, text: "A", timestamp: Date.UTC(2026, 0, 1, 10, 5) },
+      { index: 3, text: "A", timestamp: Date.UTC(2026, 0, 1, 10, 9) },
+    ]);
+    assert.equal(collapsed.collapsed, 2);
+    assert.equal(collapsed.parts.length, 2);
+    assert.match(collapsed.parts[0]!.text, /occurs 3 times.*2026-01-01 10:09 UTC/);
+    assert.equal(collapsed.parts[1]!.text, "B");
+
+    // 3. byteBoundedCut never starts at toolResult and moves cut forward past large images.
+    const branch: SessionEntry[] = [
+      {
+        type: "message",
+        id: "u1",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        message: {
+          role: "user",
+          content: [{ type: "image", mimeType: "image/png", data: "A".repeat(4_000) }],
+          timestamp: 1,
+        },
+      } as any,
+      {
+        type: "message",
+        id: "t1",
+        parentId: "u1",
+        timestamp: "2026-01-01T00:00:01.000Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c1",
+          toolName: "read",
+          content: [{ type: "text", text: "ok" }],
+          timestamp: 2,
+        },
+      } as any,
+      {
+        type: "message",
+        id: "u2",
+        parentId: "t1",
+        timestamp: "2026-01-01T00:00:02.000Z",
+        message: { role: "user", content: "small tail", timestamp: 3 },
+      } as any,
+    ];
+    const cut = byteBoundedCut(branch, "u1", 500);
+    assert.ok(cut);
+    assert.equal(cut.firstKeptEntryId, "u2", "must skip toolResult and cut at user message");
+    assert.equal(cut.messages.length, 2);
+    assert.equal(byteBoundedCut(branch, "u2", 500), undefined);
+
+    // 4. Config rejects array maxRequestBytesByModel and handles pathological * globs linearly.
+    const { file, cleanup } = createTmpConfig();
+    try {
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ version: 1, enabled: true, model: "inherit", maxRequestBytesByModel: [123] }),
+      );
+      const loaded = loadSmartCompactionConfig(file);
+      assert.equal(loaded.maxRequestBytesByModel, undefined);
+    } finally {
+      cleanup();
+    }
+    const redosConfig: SmartCompactionConfig = {
+      version: 1,
+      enabled: true,
+      model: "inherit",
+      maxRequestBytesByModel: { [`p/${"*".repeat(40)}x`]: 123_456 },
+    };
+    const t0 = Date.now();
+    assert.equal(maxRequestBytesForModel(redosConfig, "p", "a".repeat(200)), undefined);
+    assert.ok(Date.now() - t0 < 200, "linear glob matcher must not backtrack exponentially");
+  });
+
+  it("DA-45: getGitEngineeringState skips diff on clean/untracked-only repos and preserves file list when diff overflows", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "smart-compaction-git-edge-"));
+    try {
+      execFileSync("git", ["init", "-q"], { cwd: root });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: root });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: root });
+      fs.writeFileSync(path.join(root, "base.txt"), "hello\n");
+      execFileSync("git", ["add", "base.txt"], { cwd: root });
+      execFileSync("git", ["commit", "-qm", "init"], { cwd: root });
+
+      // Untracked-only repo (trackedCodePaths.length === 0): still available and previews untracked file.
+      fs.writeFileSync(path.join(root, "notes.txt"), "brand new note\n");
+      const untrackedOnly = await getGitEngineeringState(root);
+      assert.equal(untrackedOnly.available, true);
+      assert.deepEqual(
+        untrackedOnly.files.map((f) => f.path),
+        ["notes.txt"],
+      );
+      assert.match(untrackedOnly.patch, /brand new note/);
+
+      // >2 MiB tracked diff overflows runGit maxBuffer: must preserve available=true and file inventory.
+      fs.writeFileSync(path.join(root, "base.txt"), `${"0123456789abcdef\n".repeat(160_000)}`);
+      const overflowed = await getGitEngineeringState(root);
+      assert.equal(overflowed.available, true);
+      assert.ok(overflowed.files.some((f) => f.path === "base.txt"));
+      assert.match(overflowed.patch, /Unstaged diff omitted/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

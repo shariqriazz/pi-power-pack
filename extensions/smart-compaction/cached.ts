@@ -26,16 +26,28 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * agent's own requests, right before their payload is built, so one-off
  * requests from extensions are never mistaken for the conversation.
  */
-export function captureRequests(pi: ExtensionAPI): { last(): CapturedRequest | undefined; forget(): void } {
+export function captureRequests(
+  pi: ExtensionAPI,
+  options: { observeContext?: boolean } = {},
+): {
+  last(): CapturedRequest | undefined;
+  forget(): void;
+  observe(messages: readonly AgentMessage[] | undefined): void;
+} {
   let pending: AgentMessage[] | undefined;
   let captured: CapturedRequest | undefined;
   const forget = () => {
     pending = undefined;
     captured = undefined;
   };
-  pi.on("context_with_system", (event) => {
-    pending = [...event.messages];
-  });
+  const observe = (messages: readonly AgentMessage[] | undefined) => {
+    pending = messages ? [...messages] : undefined;
+  };
+  if (options.observeContext !== false) {
+    pi.on("context_with_system", (event) => {
+      observe(event.messages);
+    });
+  }
   pi.on("before_provider_request", (event, ctx) => {
     const messages = pending;
     pending = undefined;
@@ -45,7 +57,7 @@ export function captureRequests(pi: ExtensionAPI): { last(): CapturedRequest | u
   });
   pi.on("model_select", forget);
   pi.on("session_tree", forget);
-  return { last: () => captured, forget };
+  return { last: () => captured, forget, observe };
 }
 
 function lastIndexOf(messages: readonly AgentMessage[], message: AgentMessage): number {
