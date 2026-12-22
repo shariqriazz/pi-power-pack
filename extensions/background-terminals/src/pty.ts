@@ -1,3 +1,4 @@
+import * as os from "node:os";
 import { spawn as spawnNodePty, type IPty } from "@lydell/node-pty";
 
 export interface UniversalPty {
@@ -52,11 +53,13 @@ class BunPtyAdapter implements UniversalPty {
       if (this.exited) return;
       this.exited = true;
       this.emitData(this.decoder.decode());
-      const signal = this.proc.signalCode
-        ? typeof this.proc.signalCode === "number"
-          ? this.proc.signalCode
-          : undefined
-        : undefined;
+      const rawSignal = this.proc.signalCode;
+      const signal =
+        typeof rawSignal === "number"
+          ? rawSignal
+          : typeof rawSignal === "string"
+            ? (os.constants.signals as Record<string, number | undefined>)[rawSignal]
+            : undefined;
       for (const listener of this.exitListeners) {
         try {
           listener({ exitCode: typeof exitCode === "number" ? exitCode : 0, signal });

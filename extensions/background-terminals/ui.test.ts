@@ -115,3 +115,70 @@ test("terminal detail sends printable keys to the input and stops only on ctrl+x
     detail.dispose();
   }
 });
+
+test("terminal detail resizes to wrap width, follows tail while live, and materializes full output on scroll", () => {
+  const resizes: Array<{ cols: number; rows: number }> = [];
+  let fullReads = 0;
+  let tailCalls = 0;
+  const fullText = `${Array.from({ length: 80 }, (_, i) => `history-${i}`).join("\n")}\nDownloading 10%\rDownloading 100%\r\n`;
+  const lazySnapshot = {
+    ...snapshot,
+    output: {
+      get text() {
+        fullReads++;
+        return fullText;
+      },
+      totalBytes: Buffer.byteLength(fullText),
+      truncatedBytes: 0,
+      cursor: Buffer.byteLength(fullText),
+      version: 2,
+      spillPath: "/tmp/private.log",
+      spillTruncated: false,
+    },
+  } as any;
+  const view = {
+    get: () => lazySnapshot,
+    tail: (_id: string, maxBytes: number) => {
+      tailCalls++;
+      assert.equal(maxBytes, 32_768);
+      return "Downloading 10%\rDownloading 100%\r\n";
+    },
+    subscribeTo: () => () => {},
+    requestKill() {},
+    requestWrite() {},
+    requestResize(_id: string, cols: number, rows: number) {
+      resizes.push({ cols, rows });
+    },
+  } as any;
+  const theme = {
+    fg: (_color: string, text: string) => text,
+    bg: (_color: string, text: string) => text,
+    bold: (text: string) => text,
+  } as any;
+  const detail = new TerminalDetail(
+    { terminal: { rows: 24 }, requestRender() {} } as any,
+    theme,
+    {
+      matches: (data: string, action: string) => data === "PGUP" && action === "tui.editor.pageUp",
+      getKeys: () => [],
+    } as any,
+    view,
+    "term-1",
+    () => {},
+  );
+  try {
+    const live = detail.render(80).join("\n");
+    assert.deepEqual(resizes[0], { cols: 76, rows: 14 });
+    assert.equal(tailCalls, 1);
+    assert.equal(fullReads, 0, "live follow must use tail without materializing full text");
+    assert.match(live, /Downloading 100%/);
+    assert.doesNotMatch(live, /Downloading 10%/);
+
+    detail.handleInput("PGUP");
+    const scrolled = detail.render(80).join("\n");
+    assert.equal(fullReads, 1, "scrolling up must switch cache mode and materialize full output");
+    assert.match(scrolled, /history-/);
+  } finally {
+    detail.dispose();
+  }
+});

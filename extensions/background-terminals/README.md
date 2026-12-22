@@ -4,19 +4,19 @@ Session-scoped background pseudo-terminals for Pi. The extension combines Codex-
 
 ## Model tools
 
-- `start_terminal` — start a long-running or interactive command in a PTY.
-- `read_terminal` — read retained or incremental output, with optional long polling.
-- `write_terminal` — send input or control characters and collect the response.
-- `list_terminals` — list running and settled terminals.
-- `stop_terminal` — stop complete process groups with TERM-to-KILL escalation.
+- `bg_start_terminal` — start a long-running or interactive command in a PTY.
+- `bg_read_terminal` — read retained or incremental output, with optional long polling.
+- `bg_write_terminal` — send input or control characters and collect the response.
+- `bg_list_terminals` — list running and settled terminals.
+- `bg_stop_terminal` — stop complete process groups with TERM-to-KILL escalation.
 
-`read_terminal` and `list_terminals` are read-only and callable from codemode scripts, so a script can filter a long log down to what matters; the tools that start, write to, or stop processes use `model-only` exposure. Each output response carries a byte cursor; pass it to the next read or write to get only new output. The tools render as compact cards with expandable output, and running terminals appear in the shared **Active work** dock with elapsed time and the latest output line.
+`bg_read_terminal` and `bg_list_terminals` are read-only and callable from codemode scripts, so a script can filter a long log down to what matters; the tools that start, write to, or stop processes use `model-only` exposure. Each output response carries a byte cursor; pass it to the next read or write to get only new output. The tools render as compact cards with expandable output, and running terminals appear in the shared **Active work** dock with elapsed time and the latest output line.
 
-`start_terminal` sets `PAGER`, `GH_PAGER` and `GIT_PAGER` to `cat` for the child process. Commands such as `gh repo view` and `git log` print their output and exit without waiting for a pager keypress. Explicit interactive programs still accept input. Manual `/term start` sessions inherit the user's pager settings.
+`bg_start_terminal` sets `PAGER`, `GH_PAGER` and `GIT_PAGER` to `cat` for the child process. Commands such as `gh repo view` and `git log` print their output and exit without waiting for a pager keypress. Explicit interactive programs still accept input. Manual `/term start` sessions inherit the user's pager settings.
 
-When a model-started terminal exits, its status and a bounded output tail are delivered as a custom message. An idle parent starts a new turn for it; a busy parent receives it, together with any other pending results, just before its run would settle, and the run continues with them. Hosts that treat Pi's `agent_settled` as "done", such as Paseo schedules, therefore never stop between a result and its follow-up turn. The message never appears as user-authored or follow-up input. A terminal stopped with `stop_terminal` or `/term stop`, or whose exit a `read_terminal` call already returned, sends no message, because the model has already seen how it ended; reading a terminal that is still running does not suppress its later result.
+When a model-started terminal exits, its status and a bounded output tail are delivered as a custom message. An idle parent starts a new turn for it; a busy parent receives it, together with any other pending results, just before its run would settle, and the run continues with them. Hosts that treat Pi's `agent_settled` as "done", such as Paseo schedules, therefore never stop between a result and its follow-up turn. The message never appears as user-authored or follow-up input. A terminal stopped with `bg_stop_terminal`, `/term stop`, or the `/term` control center, or whose exit a `bg_read_terminal` call already returned, sends no message, because the caller has already seen how it ended; reading a terminal that is still running does not suppress its later result.
 
-`start_terminal` with `hold: true` keeps the run open after the model's last turn until that terminal exits, then continues with its result, so scheduled runs finish the job before they end. Use it for finite jobs, never servers or watchers. The hold ends early when the user sends a message, which cancels every hold, or when the terminal is stopped with `/term stop`. Escape cannot end it sooner, because Pi gives extensions no abort signal at that point; the abort takes effect when the terminal exits.
+`bg_start_terminal` with `hold: true` keeps the run open after the model's last turn until that terminal exits, then continues with its result, so scheduled runs finish the job before they end. Use it for finite jobs, never servers or watchers. Holds cap at 30 minutes and release early on a new user message, session switches (`/new`, `/resume`, `/fork`), or stopping the terminal with `/term stop` or from `/term`. Pi 1.8.0 does not yet pass an abort signal into `agent_before_settle`, so Escape and `/quit` cannot end an active hold early; the abort takes effect once the terminal exits or the hold cap expires.
 
 ## User interface
 

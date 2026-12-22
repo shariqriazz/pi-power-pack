@@ -42,7 +42,33 @@ test("tailText returns a bounded UTF-8-safe tail without needing full output", (
   assert.match(tail, /final-line\n$/);
 });
 
-test("property: OutputBuffer preserves UTF-8 boundaries, spill completeness, and cursor accounting across evictions", () => {
+test("view() computes text lazily without materializing on metadata reads and clears evicted slots", () => {
+  const buffer = new OutputBuffer(64);
+  for (let i = 0; i < 200; i++) {
+    buffer.push(`chunk-${i.toString().padStart(3, "0")}-xxxx\n`);
+  }
+  const internal = buffer as unknown as { chunks: Array<unknown>; head: number; cacheValid: boolean };
+  assert.ok(internal.head > 0, "expected head index to advance before compaction");
+  for (let i = 0; i < internal.head; i++) {
+    assert.equal(internal.chunks[i], undefined, `evicted slot ${i} must be cleared`);
+  }
+
+  const view = buffer.view();
+  assert.ok(Object.keys(view).includes("text"), "text getter must remain enumerable");
+  void view.totalBytes;
+  void view.version;
+  void view.cursor;
+  void view.truncatedBytes;
+  void view.spillPath;
+  void view.spillTruncated;
+  assert.equal(internal.cacheValid, false, "metadata reads must not materialize cachedText");
+  assert.equal(view.tailText?.(24).includes("\uFFFD"), false);
+  assert.equal(internal.cacheValid, false, "tailText must not materialize cachedText");
+  assert.ok(view.text.length > 0);
+  assert.equal(internal.cacheValid, true);
+});
+
+test("property (P-02): OutputBuffer preserves UTF-8 boundaries, spill completeness, lazy view, and slot clearing", () => {
   let seed = 0x2f6e2b1;
   const next = () => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -54,6 +80,7 @@ test("property: OutputBuffer preserves UTF-8 boundaries, spill completeness, and
     const buffer = new OutputBuffer(maxBytes, (chunk) => {
       spilled += chunk;
     });
+    const internal = buffer as unknown as { chunks: Array<unknown>; head: number; cacheValid: boolean };
     let expectedAll = "";
     let cursor = 0;
     for (let step = 0; step < 600; step++) {
@@ -64,7 +91,22 @@ test("property: OutputBuffer preserves UTF-8 boundaries, spill completeness, and
       expectedAll += chunk;
 
       if (step % 17 === 0) {
+        for (let i = 0; i < internal.head; i++) {
+          assert.equal(internal.chunks[i], undefined);
+        }
+
         const view = buffer.view();
+        // Reading metadata must never materialize cachedText.
+        assert.equal(view.cursor, buffer.totalBytes);
+        assert.equal(view.totalBytes, buffer.totalBytes);
+        assert.ok(view.version > 0);
+        assert.equal(internal.cacheValid, false);
+
+        const randomOffset = next() % (buffer.totalBytes + 1);
+        const midRead = buffer.readSince(randomOffset);
+        assert.equal(midRead.text.includes("\uFFFD"), false);
+        assert.equal(midRead.cursor, buffer.totalBytes);
+
         const whole = buffer.readSince(0);
         assert.equal(whole.text, view.text);
         assert.equal(whole.omittedBytes, view.truncatedBytes);

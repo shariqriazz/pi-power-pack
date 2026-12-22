@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import test from "node:test";
 import { MAX_RUNNING_TERMINALS, TerminalManager } from "./src/manager.ts";
 
@@ -31,6 +33,9 @@ test("runs a command in a PTY, captures output, and flushes a private full log",
     assert.equal(settled.snapshot.exitCode, 0);
     assert.match(settled.text, /hello from pty/);
     assert.ok(logPath && fs.existsSync(logPath));
+    assert.equal(path.dirname(path.dirname(logPath)), os.tmpdir());
+    assert.match(path.basename(path.dirname(logPath)), /^pi-bg-term-/);
+    assert.equal(fs.statSync(path.dirname(logPath)).mode & 0o777, 0o700);
     assert.equal(fs.statSync(logPath).mode & 0o777, 0o600);
     assert.match(fs.readFileSync(logPath, "utf8"), /hello from pty/);
   } finally {
@@ -157,6 +162,21 @@ test("pruning settled terminals deletes their private logs", async () => {
     assert.ok(oldestLog);
     assert.equal(fs.existsSync(oldestLog!), false);
     assert.equal(manager.list().length, 32);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("read honors waitMs when cursor is omitted", async () => {
+  const manager = new TerminalManager();
+  try {
+    const terminal = manager.start({
+      title: "delayed-tail",
+      command: `${JSON.stringify(process.execPath)} -e "setTimeout(() => console.log('late-line'), 80)"`,
+      cwd: process.cwd(),
+    });
+    const result = await manager.read(terminal.id, { waitMs: 2_000 });
+    assert.match(result.text, /late-line/);
   } finally {
     await manager.dispose();
   }

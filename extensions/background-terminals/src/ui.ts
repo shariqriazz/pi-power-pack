@@ -3,6 +3,10 @@ import { formatSize } from "@earendil-works/pi-coding-agent";
 import type { Component, Focusable, TUI } from "@earendil-works/pi-tui";
 import { Input, Key, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
+  clearFinished,
+  configuredKeys,
+  dashboardRows,
+  formatDurationMs,
   frameBottom,
   framedRow,
   frameTop,
@@ -16,14 +20,6 @@ import {
 import type { TerminalManagerView } from "./manager.ts";
 import type { TerminalSnapshot } from "./types.ts";
 import { terminalElapsedMs } from "./types.ts";
-import { clearFinished, dashboardRows, formatDurationMs } from "../../shared/tui-dashboard.ts";
-
-function configuredKeys(
-  keybindings: KeybindingsManager,
-  binding: Parameters<KeybindingsManager["getKeys"]>[0],
-): string {
-  return keybindings.getKeys(binding).join("/") || "unbound";
-}
 
 function statusState(snapshot: TerminalSnapshot): "active" | "success" | "warning" | "error" | "muted" {
   switch (snapshot.status) {
@@ -40,9 +36,7 @@ function statusState(snapshot: TerminalSnapshot): "active" | "success" | "warnin
 
 function outputLines(text: string, width: number): string[] {
   const out: string[] = [];
-  for (const rawLine of sanitizeTerminalText(text).split("\n")) {
-    const carriageSegments = rawLine.split("\r");
-    const line = carriageSegments.at(-1) || [...carriageSegments].reverse().find(Boolean) || "";
+  for (const line of sanitizeTerminalText(text).split("\n")) {
     if (!line) {
       out.push("");
       continue;
@@ -57,8 +51,8 @@ class OutputLineCache {
   private key = "";
   private lines: string[] = [];
 
-  get(snapshot: TerminalSnapshot, width: number, source?: () => string): string[] {
-    const key = `${snapshot.id}:${snapshot.output.version}:${width}`;
+  get(snapshot: TerminalSnapshot, width: number, mode: "tail" | "full" = "full", source?: () => string): string[] {
+    const key = `${snapshot.id}:${snapshot.output.version}:${width}:${mode}`;
     if (key !== this.key) {
       this.key = key;
       this.lines = outputLines(source ? source() : snapshot.output.text, width);
@@ -302,7 +296,7 @@ export class TerminalDashboard implements Component {
       "",
       ` ${theme.fg("muted", "LATEST")}`,
     ];
-    const output = this.outputCache.get(terminal, Math.max(10, width - 2), () =>
+    const output = this.outputCache.get(terminal, Math.max(10, width - 2), "tail", () =>
       this.view.tail ? this.view.tail(terminal.id, 16_384) : terminal.output.text.slice(-16_384),
     );
     const room = Math.max(1, height - lines.length - 2);
@@ -447,7 +441,7 @@ export class TerminalDetail implements Component, Focusable {
       ];
     const viewport = this.viewportHeight();
     if (terminal.status === "running") {
-      this.view.requestResize(this.id, Math.max(20, width - 2), viewport);
+      this.view.requestResize(this.id, Math.max(20, width - 4), viewport);
     }
     const lines = [
       joinSides(
@@ -462,7 +456,15 @@ export class TerminalDetail implements Component, Focusable {
         `live output · ${formatSize(terminal.output.totalBytes)} · ${terminal.cols}×${terminal.rows}`,
       ),
     ];
-    const output = this.outputCache.get(terminal, Math.max(10, width - 4));
+    const mode = this.scrollOffset === 0 ? "tail" : "full";
+    const output = this.outputCache.get(
+      terminal,
+      Math.max(10, width - 4),
+      mode,
+      mode === "tail"
+        ? () => (this.view.tail ? this.view.tail(terminal.id, 32_768) : terminal.output.text.slice(-32_768))
+        : undefined,
+    );
     const maxOffset = Math.max(0, output.length - viewport);
     this.scrollOffset = Math.min(this.scrollOffset, maxOffset);
     const end = output.length - this.scrollOffset;

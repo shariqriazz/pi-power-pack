@@ -77,8 +77,7 @@ function shellInvocation(command: string): { file: string; args: string[] } {
 
 function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, milliseconds);
-    timer.unref?.();
+    setTimeout(resolve, milliseconds);
   });
 }
 
@@ -99,11 +98,7 @@ export class TerminalManager {
   constructor(environment: NodeJS.ProcessEnv = process.env, options: { maxFullLogBytes?: number } = {}) {
     this.environment = environment;
     this.maxFullLogBytes = Math.max(1, options.maxFullLogBytes ?? MAX_FULL_LOG_BYTES);
-    const base = path.join(os.tmpdir(), "pi-background-terminals");
-    fs.mkdirSync(base, { recursive: true, mode: 0o700 });
-    fs.chmodSync(base, 0o700);
-    this.spillDir = fs.mkdtempSync(path.join(base, "session-"));
-    fs.chmodSync(this.spillDir, 0o700);
+    this.spillDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bg-term-"));
     this.view = {
       list: () => this.list(),
       get: (id) => this.get(id),
@@ -321,19 +316,26 @@ export class TerminalManager {
     if (entry.settledFinal || entry.settling) return;
     entry.settling = true;
     let flushed = entry.spill.writableFinished;
-    await Promise.race([
-      new Promise<void>((resolve) => {
-        if (flushed) {
-          resolve();
-          return;
-        }
-        entry.spill.end(() => {
-          flushed = true;
-          resolve();
-        });
-      }),
-      wait(FLUSH_GRACE_MS),
-    ]);
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          if (flushed) {
+            resolve();
+            return;
+          }
+          entry.spill.end(() => {
+            flushed = true;
+            resolve();
+          });
+        }),
+        new Promise<void>((resolve) => {
+          flushTimer = setTimeout(resolve, FLUSH_GRACE_MS);
+        }),
+      ]);
+    } finally {
+      if (flushTimer) clearTimeout(flushTimer);
+    }
     if (!flushed) {
       entry.snapshot.errorText ??= "Full-log flush timed out; the spill file may be incomplete.";
       entry.output.spillPath = undefined;
@@ -385,7 +387,18 @@ export class TerminalManager {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (entry.snapshot.status !== "running" && !this.groupAlive(entry)) return;
-      await Promise.race([entry.settled, wait(25)]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          entry.settled,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 25);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (entry.snapshot.status !== "running" && !this.groupAlive(entry)) return;
       if (entry.snapshot.status !== "running") await wait(25);
     }
   }
@@ -447,7 +460,7 @@ export class TerminalManager {
       options.waitMs &&
       options.waitMs > 0 &&
       entry.snapshot.status === "running" &&
-      cursor === entry.output.totalBytes
+      (cursor === undefined || cursor === entry.output.totalBytes)
     ) {
       await this.waitForChange(id, Math.min(10_000, options.waitMs), options.signal);
     }

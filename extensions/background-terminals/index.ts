@@ -6,8 +6,8 @@ import type {
   ExtensionContext,
   ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { formatSize, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import { Markdown, Text } from "@earendil-works/pi-tui";
+import { formatSize } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { clearActivitySource, setActivitySource } from "../shared/activity-dock.ts";
 import { ACTIVE_TERMINALS, publishSessionLines, sessionKeyOf } from "../shared/session-published.ts";
@@ -28,7 +28,6 @@ import { openTerminalDashboard } from "./src/ui.ts";
 
 const resultKey = (id: string): string => `background-terminal:${id}`;
 
-const STATUS_KEY = "background-terminals";
 const ACTIVITY_SOURCE = "background-terminals";
 
 function titleFrom(command: string, title?: string): string {
@@ -52,13 +51,12 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
   let activityContext: ExtensionContext | undefined;
   let unsubscribe: (() => void) | undefined;
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
-  let lastStatus = "";
   const pendingResults = new Map<string, TerminalSnapshot>();
   const modelOwned = new Set<string>();
   const starting = new Set<string>();
   // Terminals started with hold: true; resolving releases the run once the result is queued.
   const holds = new Map<string, () => void>();
-  // Stopped through stop_terminal or /term stop: the caller already sees the final status.
+  // Stopped through bg_stop_terminal, /term stop, or /term UI: the caller already sees the final status.
   const stopping = new Set<string>();
   const stop = async (ids: string[]) => {
     for (const id of ids) stopping.add(id);
@@ -122,35 +120,25 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
   }
 
   function updateStatus(): void {
-    if (!ui || !manager) return;
+    if (!activityContext || !manager) return;
     const terminals = manager.list();
-    const running = terminals.filter((terminal) => terminal.status === "running").length;
-    const next = running > 0 ? `${running} background terminal${running === 1 ? "" : "s"} · /term` : "";
-    if (activityContext) {
-      setActivitySource(
-        activityContext,
-        ACTIVITY_SOURCE,
-        terminals
-          .filter((terminal) => terminal.status === "running")
-          .map((terminal) => {
-            const latest = sanitizeTerminalText(manager!.tail(terminal.id, 4_096))
-              .split(/\r?\n/)
-              .filter(Boolean)
-              .at(-1);
-            return {
-              id: terminal.id,
-              label: "Terminal",
-              title: terminal.title,
-              detail: `${formatDurationMs(terminalElapsedMs(terminal))}${latest ? ` · ${oneLine(latest)}` : ""}`,
-              state: "active" as const,
-              priority: 50,
-            };
-          }),
-      );
-    }
-    if (next === lastStatus) return;
-    lastStatus = next;
-    ui.setStatus(STATUS_KEY, undefined);
+    setActivitySource(
+      activityContext,
+      ACTIVITY_SOURCE,
+      terminals
+        .filter((terminal) => terminal.status === "running")
+        .map((terminal) => {
+          const latest = sanitizeTerminalText(manager!.tail(terminal.id, 4_096)).split("\n").filter(Boolean).at(-1);
+          return {
+            id: terminal.id,
+            label: "Terminal",
+            title: terminal.title,
+            detail: `${formatDurationMs(terminalElapsedMs(terminal))}${latest ? ` · ${oneLine(latest)}` : ""}`,
+            state: "active" as const,
+            priority: 50,
+          };
+        }),
+    );
   }
 
   function flushResult(id: string): void {
@@ -191,6 +179,8 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async () => {
+    unpublishTerminals?.();
+    unpublishTerminals = undefined;
     pendingResults.clear();
     modelOwned.clear();
     starting.clear();
@@ -199,18 +189,16 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
     statusTimer = undefined;
     unsubscribe?.();
     unsubscribe = undefined;
-    ui?.setStatus(STATUS_KEY, undefined);
     if (activityContext) clearActivitySource(activityContext, ACTIVITY_SOURCE);
     activityContext = undefined;
     ui = undefined;
-    lastStatus = "";
     const closing = manager;
     manager = undefined;
     await closing?.dispose();
   });
 
   pi.registerTool({
-    name: "start_terminal",
+    name: "bg_start_terminal",
     label: "Start Background Terminal",
     description:
       "Run a shell command in a background pseudo-terminal (PTY) and return its terminal id. " +
@@ -218,8 +206,8 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
       `At most ${MAX_RUNNING_TERMINALS} terminals run at once, and all of them stop when the session ends.`,
     promptSnippet: "Run a long or interactive command in a background PTY.",
     promptGuidelines: [
-      "Use start_terminal for any command that may take more than about a minute or whose duration you cannot predict, including servers, watchers, builds, tests, installs, downloads, and scripts that process many files or call models in a loop, and for interactive commands. Use bash only for short commands whose output you need now; if bash would need a timeout over 60 seconds, use start_terminal instead.",
-      "After start_terminal, continue independent work or end the turn. When the terminal's result message arrives, continue the task from it instead of polling with read_terminal or list_terminals.",
+      "Use bg_start_terminal for any command that may take more than about a minute or whose duration you cannot predict, including servers, watchers, builds, tests, installs, downloads, and scripts that process many files or call models in a loop, and for interactive commands. Use bash only for short commands whose output you need now; if bash would need a timeout over 60 seconds, use bg_start_terminal instead.",
+      "After bg_start_terminal, continue independent work or end the turn. When the terminal's result message arrives, continue the task from it instead of polling with bg_read_terminal or bg_list_terminals.",
     ],
     exposure: "model-only",
     parameters: Type.Object({
@@ -301,7 +289,7 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "read_terminal",
+    name: "bg_read_terminal",
     label: "Read Background Terminal",
     description:
       "Read a background terminal's output since a cursor; omit the cursor for the retained tail. " +
@@ -359,11 +347,11 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "write_terminal",
+    name: "bg_write_terminal",
     label: "Write Background Terminal",
     description:
       "Send input to a running background terminal and return the output it produces. Enter is appended unless press_enter is false; " +
-      "send \\u0003 with press_enter=false for Ctrl+C. Use stop_terminal to end the process.",
+      "send \\u0003 with press_enter=false for Ctrl+C. Use bg_stop_terminal to end the process.",
     exposure: "model-only",
     parameters: Type.Object({
       id: Type.String({ description: "Terminal id." }),
@@ -380,10 +368,27 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
       const cursor = params.cursor ?? current.output.cursor;
       const writtenAt = current.output.totalBytes;
       const input = params.press_enter === false ? params.input : `${params.input}\r`;
+      const waitMs = params.wait_ms ?? 250;
+      const quiescenceMs = 50;
+      const deadline = Date.now() + waitMs;
       getManager().write(params.id, input);
-      // Wait for a response to this input, even when older output is still unread before the cursor;
-      // then return everything since the caller's cursor.
-      await getManager().read(params.id, { cursor: writtenAt, waitMs: params.wait_ms ?? 250, signal });
+      // Wait for a response to this input, even when older output is still unread before the cursor,
+      // then allow a brief quiescence gap so REPL replies arriving after kernel echo stay in the same turn.
+      const first = await getManager().read(params.id, { cursor: writtenAt, waitMs, signal });
+      if (waitMs > 0 && first.snapshot.status === "running") {
+        let seen = first.cursor;
+        while (Date.now() < deadline) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          const next = await getManager().read(params.id, {
+            cursor: seen,
+            waitMs: Math.min(quiescenceMs, remaining),
+            signal,
+          });
+          if (next.snapshot.status !== "running" || next.cursor === seen) break;
+          seen = next.cursor;
+        }
+      }
       const result = await getManager().read(params.id, { cursor, signal });
       // The model saw how the process ended, so its result must not arrive again later.
       if (result.snapshot.status !== "running") consume(params.id);
@@ -424,7 +429,7 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "list_terminals",
+    name: "bg_list_terminals",
     label: "List Background Terminals",
     description: "List background terminals with id, status, pid, elapsed time, and working directory.",
     annotations: { readOnlyHint: true, openWorldHint: false },
@@ -471,7 +476,7 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "stop_terminal",
+    name: "bg_stop_terminal",
     label: "Stop Background Terminals",
     description: "Stop background terminals by id (SIGTERM, then SIGKILL) and return their final status.",
     exposure: "model-only",
@@ -543,23 +548,16 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
       .slice(1)
       .join("\n")
       .trim();
+    const bodyLines = body ? body.split("\n") : [];
     if (expanded) {
-      const markdown = new Markdown(body, 0, 0, getMarkdownTheme());
-      const title = new Text(header, 0, 0);
-      return {
-        render: (width: number) => [...title.render(width), ...markdown.render(width)],
-        invalidate: () => {
-          title.invalidate();
-          markdown.invalidate();
-        },
-      };
+      return new Text([header, ...bodyLines.map((line) => theme.fg("toolOutput", line))].join("\n"), 0, 0);
     }
-    const preview = body.split("\n").slice(0, 8);
+    const preview = bodyLines.slice(0, 8);
     return new Text(
       [
         header,
         ...preview.map((line) => theme.fg("toolOutput", line)),
-        ...(body.split("\n").length > 8 ? [theme.fg("dim", "… ctrl+o to expand")] : []),
+        ...(bodyLines.length > 8 ? [theme.fg("dim", "… ctrl+o to expand")] : []),
       ].join("\n"),
       0,
       0,
@@ -577,7 +575,13 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
       ctx.ui.notify("No background terminals to display.", "info");
       return;
     }
-    await openTerminalDashboard(ctx, getManager().view);
+    const view = getManager().view;
+    await openTerminalDashboard(ctx, {
+      ...view,
+      requestKill: (id) => {
+        void stop([id]).catch(() => undefined);
+      },
+    });
   };
 
   pi.registerCommand("term", {
@@ -593,8 +597,8 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
         ctx.ui.notify(`Cleared ${clearFinished(getManager().list())} finished terminals from the dashboard.`, "info");
         return;
       }
-      if (trimmed.startsWith("start ")) {
-        const command = trimmed.slice("start ".length).trim();
+      if (trimmed === "start" || trimmed.startsWith("start ")) {
+        const command = trimmed.slice("start".length).trim();
         if (!command) {
           ctx.ui.notify("Usage: /term start <command>", "error");
           return;
@@ -611,11 +615,11 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
         }
         return;
       }
-      if (trimmed.startsWith("stop ")) {
+      if (trimmed === "stop" || trimmed.startsWith("stop ")) {
         const ids = [
           ...new Set(
             trimmed
-              .slice("stop ".length)
+              .slice("stop".length)
               .split(/[\s,]+/)
               .filter(Boolean),
           ),
@@ -642,10 +646,5 @@ export default function backgroundTerminals(pi: ExtensionAPI) {
   pi.registerCommand("ps", {
     description: "Open the background terminal control center",
     handler: async (_args, ctx) => openCommand(ctx),
-  });
-
-  pi.on("session_shutdown", () => {
-    unpublishTerminals?.();
-    unpublishTerminals = undefined;
   });
 }

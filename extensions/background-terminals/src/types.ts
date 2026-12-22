@@ -8,6 +8,7 @@ export interface TerminalOutputView {
   readonly version: number;
   readonly spillPath?: string;
   readonly spillTruncated: boolean;
+  readonly tailText?: (maxBytes: number) => string;
 }
 
 export interface TerminalSnapshot {

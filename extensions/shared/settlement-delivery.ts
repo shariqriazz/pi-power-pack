@@ -23,9 +23,12 @@ interface HoldEntry {
 interface Coordinator {
   parentActive: boolean;
   shuttingDown: boolean;
+  isIdle: () => boolean;
   pending: Array<{ message: SettlementMessage; key?: string }>;
   holds: Map<string, HoldEntry>;
-  flush(): void;
+  wakeHoldWaiters: Set<() => void>;
+  clearHolds(): void;
+  flush(triggerTurn?: boolean): void;
 }
 
 const HOLD_POLL_MS = 250;
@@ -47,15 +50,29 @@ function createCoordinator(pi: ExtensionAPI): Coordinator {
   const coordinator: Coordinator = {
     parentActive: false,
     shuttingDown: false,
+    isIdle: () => true,
     pending: [],
     holds: new Map(),
-    flush() {
-      if (coordinator.parentActive || coordinator.shuttingDown || coordinator.pending.length === 0) return;
+    wakeHoldWaiters: new Set(),
+    clearHolds() {
+      coordinator.holds.clear();
+      for (const wake of coordinator.wakeHoldWaiters) wake();
+      coordinator.wakeHoldWaiters.clear();
+    },
+    flush(triggerTurn = true) {
+      if (
+        coordinator.parentActive ||
+        coordinator.shuttingDown ||
+        !coordinator.isIdle() ||
+        coordinator.pending.length === 0
+      ) {
+        return;
+      }
       const batch = coordinator.pending.splice(0);
       for (const { message } of batch.slice(0, -1)) {
         pi.sendMessage(message, { triggerTurn: false });
       }
-      pi.sendMessage(batch.at(-1)!.message, { triggerTurn: true });
+      pi.sendMessage(batch.at(-1)!.message, { triggerTurn });
     },
   };
   return coordinator;
@@ -80,6 +97,7 @@ export function settlementDelivery(pi: ExtensionAPI): DeliverSettlement {
       coordinator = createCoordinator(pi);
       coordinators.set(sessionKey, coordinator);
     }
+    coordinator.isIdle = typeof ctx.isIdle === "function" ? () => ctx.isIdle() : () => true;
     coordinator.parentActive = false;
     coordinator.shuttingDown = false;
   });
@@ -90,14 +108,18 @@ export function settlementDelivery(pi: ExtensionAPI): DeliverSettlement {
   // before it: from agent_before_settle, inside the same run.
   // Release holds before session replacement (/new, /resume, /fork) so Pi's abort() never deadlocks waiting on a hold.
   const clearHolds = () => {
-    coordinator?.holds.clear();
+    coordinator?.clearHolds();
   };
   pi.on("session_before_switch", clearHolds);
   pi.on("session_before_fork", clearHolds);
 
   pi.on("agent_before_settle", async (event, ctx) => {
     const active = coordinator;
-    if (!active || active.shuttingDown || event.outcome === "aborted") return;
+    if (!active || active.shuttingDown) return;
+    if (event.outcome === "aborted") {
+      active.clearHolds();
+      return;
+    }
     const signal = (event as { signal?: AbortSignal }).signal ?? ctx.signal;
     while (active.holds.size > 0 && !active.shuttingDown) {
       const now = Date.now();
@@ -106,15 +128,18 @@ export function settlementDelivery(pi: ExtensionAPI): DeliverSettlement {
       }
       if (active.holds.size === 0) break;
       if (ctx.hasPendingMessages() || signal?.aborted) {
-        active.holds.clear();
+        active.clearHolds();
         break;
       }
       let timer: ReturnType<typeof setTimeout> | undefined;
       let onAbort: (() => void) | undefined;
+      let wake: (() => void) | undefined;
       try {
         await Promise.race([
           ...[...active.holds.values()].map((entry) => entry.done),
           new Promise<void>((resolve) => {
+            wake = () => resolve();
+            active.wakeHoldWaiters.add(wake);
             timer = setTimeout(resolve, HOLD_POLL_MS);
             timer.unref?.();
             if (signal) {
@@ -124,6 +149,7 @@ export function settlementDelivery(pi: ExtensionAPI): DeliverSettlement {
           }),
         ]);
       } finally {
+        if (wake) active.wakeHoldWaiters.delete(wake);
         if (timer) clearTimeout(timer);
         if (signal && onAbort) signal.removeEventListener("abort", onAbort);
       }
@@ -144,9 +170,14 @@ export function settlementDelivery(pi: ExtensionAPI): DeliverSettlement {
       continue: true,
     };
   });
-  pi.on("agent_settled", () => {
+  pi.on("agent_settled", (event) => {
     if (!coordinator) return;
     coordinator.parentActive = false;
+    if ((event as { aborted?: boolean } | undefined)?.aborted) {
+      coordinator.clearHolds();
+      coordinator.flush(false);
+      return;
+    }
     coordinator.flush();
   });
   pi.on("session_shutdown", () => {
@@ -154,7 +185,7 @@ export function settlementDelivery(pi: ExtensionAPI): DeliverSettlement {
       coordinator.shuttingDown = true;
       coordinator.parentActive = false;
       coordinator.pending.length = 0;
-      coordinator.holds.clear();
+      coordinator.clearHolds();
     }
     if (sessionKey) coordinators.delete(sessionKey);
     coordinator = undefined;

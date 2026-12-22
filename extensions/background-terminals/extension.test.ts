@@ -41,7 +41,7 @@ test("registers the PTY tool surface, control-center commands, and lifecycle cle
 
   assert.deepEqual(
     [...tools.keys()],
-    ["start_terminal", "read_terminal", "write_terminal", "list_terminals", "stop_terminal"],
+    ["bg_start_terminal", "bg_read_terminal", "bg_write_terminal", "bg_list_terminals", "bg_stop_terminal"],
   );
   assert.deepEqual(commands, ["term", "ps"]);
   assert.deepEqual(renderers, ["background-terminal-result"]);
@@ -50,28 +50,29 @@ test("registers the PTY tool surface, control-center commands, and lifecycle cle
   assert.ok(hooks.includes("agent_settled"));
   assert.ok(hooks.includes("session_shutdown"));
 
-  const start = tools.get("start_terminal");
+  const start = tools.get("bg_start_terminal");
   assert.match(start.description, /pseudo-terminal \(PTY\)/);
   assert.match(start.description, /arrives as a new message that starts your next turn/);
   const guidelines = start.promptGuidelines.join("\n");
   assert.match(guidelines, /more than about a minute or whose duration you cannot predict/);
-  assert.match(guidelines, /timeout over 60 seconds, use start_terminal instead/);
+  assert.match(guidelines, /timeout over 60 seconds, use bg_start_terminal instead/);
   assert.match(guidelines, /end the turn/);
-  assert.match(guidelines, /instead of polling with read_terminal or list_terminals/);
+  assert.match(guidelines, /instead of polling with bg_read_terminal or bg_list_terminals/);
   assert.match(JSON.stringify(start.parameters), /working_dir/);
 
-  const read = tools.get("read_terminal");
+  const read = tools.get("bg_read_terminal");
   assert.match(read.description, /when the user asks for progress or the process is waiting for input/);
   assert.match(read.description, /Completion output arrives on its own/);
   for (const tool of tools.values()) {
-    const scriptable = tool.name === "read_terminal" || tool.name === "list_terminals";
+    const scriptable = tool.name === "bg_read_terminal" || tool.name === "bg_list_terminals";
     assert.equal(tool.exposure, scriptable ? undefined : "model-only", `${tool.name} exposure`);
     assert.equal(typeof tool.renderCall, "function", `${tool.name} should render a compact call card`);
     assert.equal(typeof tool.renderResult, "function", `${tool.name} should render a compact result card`);
   }
 
-  const write = tools.get("write_terminal");
+  const write = tools.get("bg_write_terminal");
   assert.match(write.description, /Ctrl\+C/);
+  assert.match(write.description, /bg_stop_terminal/);
   assert.match(JSON.stringify(write.parameters), /press_enter/);
 });
 
@@ -97,7 +98,7 @@ test("aborting startup stops the newly created terminal instead of orphaning it"
   hooks.get("session_start")?.({}, context);
   const controller = new AbortController();
   const starting = tools
-    .get("start_terminal")
+    .get("bg_start_terminal")
     .execute(
       "call-abort",
       { command: "sleep 30", title: "abort fixture", wait_ms: 5_000 },
@@ -108,7 +109,7 @@ test("aborting startup stops the newly created terminal instead of orphaning it"
   setTimeout(() => controller.abort(), 50);
   await assert.rejects(starting, /aborted/);
 
-  const listed = await tools.get("list_terminals").execute();
+  const listed = await tools.get("bg_list_terminals").execute();
   assert.equal(listed.details.terminals.length, 1);
   assert.equal(listed.details.terminals[0].status, "killed");
   assert.equal(messages.length, 0);
@@ -135,15 +136,16 @@ test("settlement waits locally while the parent is active and flushes at agent_s
     },
   } as never);
 
+  let idle = false;
   const context = {
     cwd: process.cwd(),
     hasUI: false,
-    isIdle: () => false,
+    isIdle: () => idle,
     ui: {},
   };
   hooks.get("session_start")?.({}, context);
   hooks.get("agent_start")?.({});
-  const started = await tools.get("start_terminal").execute(
+  const started = await tools.get("bg_start_terminal").execute(
     "call-read-settled",
     {
       command: `${JSON.stringify(process.execPath)} -e "setTimeout(() => console.log('finished'), 30)"`,
@@ -155,11 +157,12 @@ test("settlement waits locally while the parent is active and flushes at agent_s
     context,
   );
   await new Promise((resolve) => setTimeout(resolve, 500));
-  // list_terminals reports the exit without showing the output, so the result is still owed.
-  const listed = await tools.get("list_terminals").execute("call-list", {}, undefined);
+  // bg_list_terminals reports the exit without showing the output, so the result is still owed.
+  const listed = await tools.get("bg_list_terminals").execute("call-list", {}, undefined);
   assert.equal(listed.details.terminals.find((terminal: any) => terminal.id === started.details.id)?.status, "done");
   assert.equal(custom.length, 0, "active-parent settlement must stay out of Pi's visible queues");
   assert.deepEqual(user, []);
+  idle = true;
   hooks.get("agent_settled")?.({});
   assert.equal(custom.length, 1);
   assert.match(custom[0]?.message.content, /read completion fixture.*completed successfully/s);
@@ -189,7 +192,7 @@ test("a terminal that settles during its initial read returns synchronously with
   const context = { cwd: process.cwd(), hasUI: false, isIdle: () => false, ui: {} };
   hooks.get("session_start")?.({}, context);
   const result = await tools
-    .get("start_terminal")
+    .get("bg_start_terminal")
     .execute(
       "call-sync-settle",
       { command: `${JSON.stringify(process.execPath)} -e ""`, title: "sync fixture", wait_ms: 5_000 },
@@ -230,7 +233,7 @@ test("a model-started terminal returns immediately and wakes an idle parent on c
   };
   hooks.get("session_start")?.({}, context);
   const startedAt = Date.now();
-  const result = await tools.get("start_terminal").execute(
+  const result = await tools.get("bg_start_terminal").execute(
     "call-1",
     {
       command: `${JSON.stringify(process.execPath)} -e "setTimeout(() => console.log('finished'), 40)"`,
@@ -242,7 +245,7 @@ test("a model-started terminal returns immediately and wakes an idle parent on c
     context,
   );
   assert.equal(result.details.status, "running");
-  assert.ok(Date.now() - startedAt < 500, "start_terminal should not wait for process completion");
+  assert.ok(Date.now() - startedAt < 500, "bg_start_terminal should not wait for process completion");
 
   const deadline = Date.now() + 2_000;
   while (custom.length === 0 && Date.now() < deadline) {
@@ -286,19 +289,23 @@ test("/term stop accepts space- and comma-separated ids", async () => {
   const ids: string[] = [];
   for (let index = 0; index < 3; index++) {
     const started = await tools
-      .get("start_terminal")
+      .get("bg_start_terminal")
       .execute(`call-${index}`, { command: "sleep 30", wait_ms: 0 }, undefined, undefined, context);
     ids.push(started.details.id);
   }
   await commands.get("term").handler(`stop ${ids[0]}\t${ids[1]},${ids[2]}`, context);
-  const listed = await tools.get("list_terminals").execute("list", {}, undefined, undefined, context);
+  const listed = await tools.get("bg_list_terminals").execute("list", {}, undefined, undefined, context);
   for (const id of ids) {
     assert.equal(listed.details.terminals.find((terminal: any) => terminal.id === id)?.status, "killed", id);
   }
+  await commands.get("term").handler("start", context);
+  await commands.get("term").handler("stop", context);
+  assert.ok(notes.some((note) => /Usage: \/term start <command>/.test(note)));
+  assert.ok(notes.some((note) => /Usage: \/term stop <id>/.test(note)));
   await hooks.get("session_shutdown")?.();
 });
 
-test("write_terminal waits for output after its input even when older output is unread", async () => {
+test("bg_write_terminal waits for output after its input and captures delayed REPL replies", async () => {
   const tools = new Map<string, any>();
   const hooks = new Map<string, (...args: any[]) => any>();
   extension({
@@ -312,9 +319,9 @@ test("write_terminal waits for output after its input even when older output is 
   const context = { cwd: process.cwd(), hasUI: false, isIdle: () => false, ui: {} };
   hooks.get("session_start")?.({}, context);
   hooks.get("agent_start")?.({}, context);
-  const script = `console.log("ready"); process.stdin.once("data", () => setTimeout(() => process.exit(0), 200));`;
+  const script = `console.log("ready"); process.stdin.once("data", () => setTimeout(() => { console.log("repl-reply:42"); setTimeout(() => process.exit(0), 200); }, 20));`;
   await tools
-    .get("start_terminal")
+    .get("bg_start_terminal")
     .execute(
       "s1",
       { command: `${JSON.stringify(process.execPath)} -e '${script}'`, wait_ms: 0 },
@@ -323,10 +330,40 @@ test("write_terminal waits for output after its input even when older output is 
       context,
     );
   await new Promise((resolve) => setTimeout(resolve, 500));
-  // cursor 0 leaves "ready" unread; the call must still wait for what the input produces (its echo).
+  // cursor 0 leaves "ready" unread; the call must wait for echo AND the delayed REPL reply.
   const result = await tools
-    .get("write_terminal")
+    .get("bg_write_terminal")
     .execute("w1", { id: "term-1", input: "hello-input", cursor: 0, wait_ms: 3_000 }, undefined, undefined, context);
-  assert.match(result.content[0].text, /ready[\s\S]*hello-input/);
+  assert.match(result.content[0].text, /ready[\s\S]*hello-input[\s\S]*repl-reply:42/);
   await hooks.get("session_shutdown")?.();
+});
+
+test("expanded background-terminal-result renders plain text instead of parsing Markdown", () => {
+  const renderers = new Map<string, any>();
+  extension({
+    registerTool() {},
+    registerCommand() {},
+    registerMessageRenderer(name: string, renderer: any) {
+      renderers.set(name, renderer);
+    },
+    on() {},
+    sendMessage() {},
+    sendUserMessage() {},
+  } as never);
+  const theme = {
+    fg: (_color: string, text: string) => text,
+    bold: (text: string) => text,
+  };
+  const renderer = renderers.get("background-terminal-result");
+  const component = renderer(
+    {
+      content: "Background terminal term-1 completed.\n\n# not-a-heading\n**literal** | col |",
+      details: { id: "term-1", title: "build", status: "done", exitCode: 0 },
+    },
+    { expanded: true },
+    theme,
+  );
+  const rendered = component.render(80).join("\n");
+  assert.match(rendered, /# not-a-heading/);
+  assert.match(rendered, /\*\*literal\*\* \| col \|/);
 });

@@ -7,7 +7,7 @@ interface Chunk {
 }
 
 export class OutputBuffer {
-  private chunks: Chunk[] = [];
+  private chunks: Array<Chunk | undefined> = [];
   private head = 0;
   private retainedBytes = 0;
   private cachedText = "";
@@ -71,7 +71,8 @@ export class OutputBuffer {
     this.chunks.push(chunk);
     this.retainedBytes += bytes;
     while (this.retainedBytes > this.maxRetainedBytes && this.chunks.length - this.head > 1) {
-      const removed = this.chunks[this.head++]!;
+      const removed = this.chunks[this.head]!;
+      this.chunks[this.head++] = undefined;
       this.retainedBytes -= removed.end - removed.start;
       this._truncatedBytes = removed.end;
     }
@@ -141,21 +142,29 @@ export class OutputBuffer {
     return tail.reverse().join("");
   }
 
-  view(): TerminalOutputView {
+  private joinText(): string {
     if (!this.cacheValid) {
       const parts: string[] = [];
       for (let index = this.head; index < this.chunks.length; index++) parts.push(this.chunks[index]!.text);
       this.cachedText = parts.join("");
       this.cacheValid = true;
     }
+    return this.cachedText;
+  }
+
+  view(): TerminalOutputView {
+    const buffer = this;
     return {
-      text: this.cachedText,
+      get text() {
+        return buffer.joinText();
+      },
       totalBytes: this._totalBytes,
       truncatedBytes: this._truncatedBytes,
       cursor: this._totalBytes,
       version: this._version,
       spillPath: this.spillPath,
       spillTruncated: this.spillTruncated,
+      tailText: (maxBytes: number) => buffer.tailText(maxBytes),
     };
   }
 }

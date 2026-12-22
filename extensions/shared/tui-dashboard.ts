@@ -1,5 +1,12 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+
+export function configuredKeys(
+  keybindings: KeybindingsManager,
+  binding: Parameters<KeybindingsManager["getKeys"]>[0],
+): string {
+  return keybindings.getKeys(binding).join("/") || "unbound";
+}
 
 export type SemanticState = "active" | "success" | "warning" | "error" | "muted";
 
@@ -28,7 +35,7 @@ const STATE_COLORS = {
   muted: "muted",
 } as const;
 
-export function stateDot(theme: Theme, state: SemanticState): string {
+function stateDot(theme: Theme, state: SemanticState): string {
   return theme.fg(STATE_COLORS[state], "●");
 }
 
@@ -36,11 +43,28 @@ export function stateLabel(theme: Theme, state: SemanticState, label: string): s
   return `${stateDot(theme, state)} ${theme.fg(STATE_COLORS[state], label)}`;
 }
 
-export function sanitizeTerminalText(text: string): string {
+function collapseCarriageReturns(text: string): string {
+  if (!text.includes("\r")) return text;
   return text
+    .split("\n")
+    .map((line) => {
+      if (!line.includes("\r")) return line;
+      const segments = line.split("\r");
+      for (let index = segments.length - 1; index >= 0; index--) {
+        if (segments[index]) return segments[index]!;
+      }
+      return "";
+    })
+    .join("\n");
+}
+
+export function sanitizeTerminalText(text: string): string {
+  const stripped = text
     .replace(/(?:\u001b\]|\u009d)(?:[^\u0007\u001b\u009c]|\u001b(?!\\))*(?:\u0007|\u001b\\|\u009c)/g, "")
+    .replace(/(?:\u001b[PX^_]|\u0090|\u0098|\u009e|\u009f)(?:[^\u001b\u009c]|\u001b(?!\\))*(?:\u001b\\|\u009c)/g, "")
     .replace(/(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\u001b(?:[()][0-2A-Z]|[ -/]*[@-~])/g, "")
+    .replace(/\u001b(?:[()][0-2A-Z]|[ -/]*[@-~])/g, "");
+  return collapseCarriageReturns(stripped)
     .replaceAll("\t", "  ")
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
 }
@@ -65,10 +89,6 @@ export function joinSides(left: string, right: string, width: number): string {
     fittedLeft + " ".repeat(Math.max(1, safeWidth - visibleWidth(fittedLeft) - rightWidth)) + right,
     safeWidth,
   );
-}
-
-export function rule(theme: Theme, width: number, accent = false): string {
-  return theme.fg(accent ? "borderAccent" : "border", "─".repeat(Math.max(0, width)));
 }
 
 export function framedRow(theme: Theme, content: string, width: number, selected = false): string {

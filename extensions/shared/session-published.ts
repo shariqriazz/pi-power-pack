@@ -12,6 +12,8 @@ type SessionKey = object;
 export const ACTIVE_TERMINALS = "active-terminals";
 /** Subagents that have not reported back, published by Subagents. */
 export const RUNNING_SUBAGENTS = "running-subagents";
+/** Non-empty while input-mode is redirecting an aborted turn with queued user input. */
+export const INTERRUPT_REDIRECT_PENDING = "input-mode:interrupt-redirect";
 type Publisher = () => string[];
 
 const REGISTRY_KEY = Symbol.for("pi-power-pack/session-published/v1");

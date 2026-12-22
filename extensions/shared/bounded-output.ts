@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "@earendil-works/pi-coding-agent";
@@ -24,9 +24,26 @@ export interface BoundToolOutputOptions {
   artifactLabel?: string;
 }
 
-async function writeArtifact(options: BoundToolOutputOptions): Promise<string> {
-  const dir = join(tmpdir(), options.dirName);
+async function ensurePrivateDir(dirName: string): Promise<string> {
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  const scoped = uid !== undefined ? `${dirName}-${uid}` : dirName;
+  const dir = join(tmpdir(), scoped);
   await mkdir(dir, { recursive: true, mode: 0o700 });
+  const stat = await lstat(dir);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error(`Refusing to write artifact into non-directory path: ${dir}`);
+  }
+  if (uid !== undefined && stat.uid !== uid) {
+    throw new Error(`Refusing to write artifact into directory owned by uid ${stat.uid}: ${dir}`);
+  }
+  if (uid !== undefined && (stat.mode & 0o777) !== 0o700) {
+    await chmod(dir, 0o700);
+  }
+  return dir;
+}
+
+async function writeArtifact(options: BoundToolOutputOptions): Promise<string> {
+  const dir = await ensurePrivateDir(options.dirName);
   const file = join(dir, `${options.operation}-${Date.now()}-${randomBytes(4).toString("hex")}.${options.extension}`);
   await writeFile(file, options.serializeFull(), { encoding: "utf8", mode: 0o600, flag: "wx" });
   return file;
