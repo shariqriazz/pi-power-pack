@@ -6,8 +6,10 @@ import type {
   InputEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { INPUT_MODES, isInputMode, loadInputMode, saveInputMode, type InputMode } from "./config.ts";
+import { publishSessionLines, sessionKeyOf } from "../shared/session-published.ts";
 
 const STATUS_KEY = "input-mode";
+const INTERRUPT_REDIRECT_KEY = "input-mode:interrupt-redirect";
 type ModelInput = Parameters<ExtensionAPI["sendUserMessage"]>[0];
 
 interface InputModeExtensionOptions {
@@ -31,7 +33,11 @@ export function createInputModeExtension(options: InputModeExtensionOptions = {}
   return (pi: ExtensionAPI) => {
     let mode = loadInputMode(options.configFile);
     let ui: ExtensionUIContext | undefined;
+    let unpublishRedirect: (() => void) | undefined;
     const pendingInterrupts: ModelInput[] = [];
+    const clearPendingInterrupts = () => {
+      pendingInterrupts.length = 0;
+    };
 
     const updateStatus = () => {
       if (!ui) return;
@@ -79,13 +85,26 @@ export function createInputModeExtension(options: InputModeExtensionOptions = {}
 
     pi.registerCommand("input-mode", {
       description: "Choose Enter behavior while the agent runs: steer, interrupt, or follow-up",
+      getArgumentCompletions: (prefix) => {
+        const matches = INPUT_MODES.filter((item) => item.startsWith(prefix));
+        return matches.length ? matches.map((value) => ({ value, label: value })) : null;
+      },
       handler: selectMode,
     });
 
     pi.on("session_start", (_event, ctx) => {
+      pendingInterrupts.length = 0;
+      unpublishRedirect?.();
+      unpublishRedirect = publishSessionLines(INTERRUPT_REDIRECT_KEY, sessionKeyOf(ctx), () =>
+        pendingInterrupts.length > 0 ? ["pending"] : [],
+      );
       if (ctx.hasUI) ui = ctx.ui;
       updateStatus();
     });
+
+    pi.on("session_before_switch", clearPendingInterrupts);
+    pi.on("session_before_fork", clearPendingInterrupts);
+    pi.on("session_tree", clearPendingInterrupts);
 
     pi.on("agent_settled", () => {
       if (pendingInterrupts.length === 0) return;
@@ -96,6 +115,8 @@ export function createInputModeExtension(options: InputModeExtensionOptions = {}
 
     pi.on("session_shutdown", () => {
       pendingInterrupts.length = 0;
+      unpublishRedirect?.();
+      unpublishRedirect = undefined;
       ui?.setStatus(STATUS_KEY, undefined);
       ui = undefined;
     });
@@ -104,6 +125,9 @@ export function createInputModeExtension(options: InputModeExtensionOptions = {}
       // Extension-originated results and explicit Alt+Enter follow-ups retain
       // their requested delivery. Idle input and commands use Pi unchanged.
       if (event.source !== "interactive" || event.streamingBehavior !== "steer") {
+        return { action: "continue" };
+      }
+      if (event.text.trimStart().startsWith("/")) {
         return { action: "continue" };
       }
       if (mode === "steer") return { action: "continue" };

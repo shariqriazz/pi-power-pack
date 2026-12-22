@@ -4,6 +4,7 @@ export default function exitAliasExtension(pi: ExtensionAPI) {
   pi.registerCommand("exit", {
     description: "Alias for /quit",
     handler: async (_args, ctx) => {
+      if (!ctx.isIdle()) ctx.abort();
       ctx.shutdown();
     },
   });

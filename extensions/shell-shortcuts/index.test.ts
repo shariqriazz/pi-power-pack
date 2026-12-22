@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import shellShortcutsExtension from "./index.ts";
 
-test("registers /exit as a graceful shutdown alias", async () => {
+test("registers /exit as a graceful shutdown alias that aborts active runs", async () => {
   let command: { name: string; definition: any } | undefined;
   shellShortcutsExtension({
     registerCommand(name: string, definition: any) {
@@ -13,11 +13,27 @@ test("registers /exit as a graceful shutdown alias", async () => {
   assert.equal(command?.name, "exit");
   assert.equal(command?.definition.description, "Alias for /quit");
 
-  let shutdowns = 0;
+  const idleCalls: string[] = [];
   await command?.definition.handler("", {
+    isIdle: () => true,
+    abort: () => {
+      idleCalls.push("abort");
+    },
     shutdown: () => {
-      shutdowns++;
+      idleCalls.push("shutdown");
     },
   });
-  assert.equal(shutdowns, 1);
+  assert.deepEqual(idleCalls, ["shutdown"]);
+
+  const busyCalls: string[] = [];
+  await command?.definition.handler("", {
+    isIdle: () => false,
+    abort: () => {
+      busyCalls.push("abort");
+    },
+    shutdown: () => {
+      busyCalls.push("shutdown");
+    },
+  });
+  assert.deepEqual(busyCalls, ["abort", "shutdown"]);
 });

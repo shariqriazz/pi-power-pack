@@ -13,7 +13,6 @@ export type GoalProgressItem = {
 export type GoalContinuationSuppression = {
   reason: GoalSuppressionReason;
   message: string;
-  at: number;
 };
 
 export type GoalState = {

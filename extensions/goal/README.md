@@ -25,7 +25,7 @@ Use `/goal [<objective>|status|clear|edit|pause|resume]` for host-side control. 
 ## Lifecycle and accounting
 
 - State is branch-safe and persisted as Pi custom session entries.
-- Uncached input plus output usage is counted only while the goal is active.
+- Total token usage (from assistant messages and `usage` entries, using `totalTokens` or summing input, output, and cache tokens) is counted only while the goal is active.
 - Usage is checkpointed after each model/tool turn, including the request that calls `update_goal`.
 - Token limits stop work between tool turns rather than waiting for the outer agent run to finish.
 - Interrupted runs and ordinary provider errors pause the goal without bypassing the blocker gate; exhausted usage/rate limits become `usage_limited`.

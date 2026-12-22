@@ -393,7 +393,8 @@ test("goal status renders the objective and checklist in the TUI panel", async (
   await h.shutdown();
 });
 
-test("a narration-only run suppresses automatic continuation until resumed", async () => {
+test("a narration-only run suppresses automatic continuation until resumed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const h = harness();
   await h.emit("session_start", { reason: "startup" });
   await h.tools
@@ -402,7 +403,7 @@ test("a narration-only run suppresses automatic continuation until resumed", asy
   const sentBefore = h.sent.length;
   await h.emit("agent_start");
   await h.emit("agent_end", { messages: [] });
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  t.mock.timers.tick(150);
   const current = await h.tools.get("get_goal").execute("g1", {}, undefined, undefined, h.ctx);
   assert.equal(current.details.goal.status, "active");
   assert.equal(current.details.goal.continuationSuppressed.reason, "no_tool_progress");
@@ -416,35 +417,48 @@ test("a narration-only run suppresses automatic continuation until resumed", asy
   await h.shutdown();
 });
 
-test("status-only tool calls do not count as progress", async () => {
-  const h = harness();
-  await h.emit("session_start", { reason: "startup" });
-  await h.tools.get("create_goal").execute("c1", { objective: "Avoid polling loops" }, undefined, undefined, h.ctx);
-  const sentBefore = h.sent.length;
-  await h.emit("agent_start");
-  await h.emit("tool_execution_start", { toolName: "get_goal" });
-  await h.emit("agent_end", { messages: [] });
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  assert.equal(h.sent.length, sentBefore);
-  assert.equal(
-    (await h.tools.get("get_goal").execute("g1", {}, undefined, undefined, h.ctx)).details.goal.continuationSuppressed
-      .reason,
-    "no_tool_progress",
-  );
-  await h.shutdown();
+test("status-only tool calls do not count as progress", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const toolName of [
+    "get_goal",
+    "update_goal_progress",
+    "task_list",
+    "check_subagent",
+    "list_subagents",
+    "list_subagent_profiles",
+    "wait_subagent",
+    "bg_list_terminals",
+  ]) {
+    const h = harness();
+    await h.emit("session_start", { reason: "startup" });
+    await h.tools.get("create_goal").execute("c1", { objective: "Avoid polling loops" }, undefined, undefined, h.ctx);
+    const sentBefore = h.sent.length;
+    await h.emit("agent_start");
+    await h.emit("tool_execution_start", { toolName });
+    await h.emit("agent_end", { messages: [] });
+    t.mock.timers.tick(150);
+    assert.equal(h.sent.length, sentBefore, `${toolName} must not count as progress`);
+    assert.equal(
+      (await h.tools.get("get_goal").execute("g1", {}, undefined, undefined, h.ctx)).details.goal.continuationSuppressed
+        .reason,
+      "no_tool_progress",
+    );
+    await h.shutdown();
+  }
 });
 
-test("tool-backed work continues automatically at the next safe idle boundary", async () => {
+test("tool-backed work continues automatically at the next safe idle boundary", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const h = harness();
   await h.emit("session_start", { reason: "startup" });
   await h.tools.get("create_goal").execute("c1", { objective: "Continue useful work" }, undefined, undefined, h.ctx);
   const sentBefore = h.sent.length;
   await h.emit("agent_start");
-  await h.emit("tool_execution_start");
+  await h.emit("tool_execution_start", { toolName: "bash" });
   await h.emit("agent_end", { messages: [] });
   await h.emit("agent_before_settle", { outcome: "completed" });
   await h.emit("agent_settled");
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  t.mock.timers.tick(150);
   assert.equal(h.sent.length, sentBefore + 1);
   assert.equal(
     (await h.tools.get("get_goal").execute("g1", {}, undefined, undefined, h.ctx)).details.goal.continuationSuppressed,
@@ -527,7 +541,8 @@ test("accepts objectives through 20,000 Unicode characters", async () => {
   await h.shutdown();
 });
 
-test("retried errors, repeated resumes, and running subagents keep continuation honest", async () => {
+test("retried errors, repeated resumes, and running subagents keep continuation honest", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const { publishSessionLines, RUNNING_SUBAGENTS } = await import("../shared/session-published.ts");
   const h = harness();
   await h.emit("session_start", { reason: "startup" });
@@ -535,10 +550,15 @@ test("retried errors, repeated resumes, and running subagents keep continuation 
   const goalNow = async () =>
     (await h.tools.get("get_goal").execute("g", {}, undefined, undefined, h.ctx)).details.goal;
 
-  // agent_end fires before Pi retries a failed request; it is not a no-progress turn.
+  // agent_end fires before Pi retries a failed request; it is not a no-progress turn or immediate pause.
   await h.emit("agent_start");
   await h.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", errorMessage: "HTTP 500" }] });
   assert.equal((await goalNow()).continuationSuppressed, null);
+  await h.emit("agent_start");
+  await h.emit("agent_end", {
+    messages: [{ role: "assistant", stopReason: "error", errorMessage: "upstream connection aborted, retrying" }],
+  });
+  assert.equal((await goalNow()).status, "active");
 
   // An explicit resume always sends its continuation, even when nothing changed in between.
   await h.commands.get("goal").handler("pause", h.ctx);
@@ -552,9 +572,9 @@ test("retried errors, repeated resumes, and running subagents keep continuation 
   const unpublish = publishSessionLines(RUNNING_SUBAGENTS, h.ctx.sessionManager, () => ['sa-1: "build" (pi)']);
   sentBefore = h.sent.length;
   await h.emit("agent_start");
-  await h.emit("tool_execution_start", { toolName: "spawn_agent" });
+  await h.emit("tool_execution_start", { toolName: "spawn_subagent" });
   await h.emit("agent_end", { messages: [] });
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  t.mock.timers.tick(150);
   assert.equal(h.sent.length, sentBefore);
   unpublish();
   await h.emit("agent_start");
@@ -562,7 +582,7 @@ test("retried errors, repeated resumes, and running subagents keep continuation 
   // A real turn records usage, so its continuation prompt differs from the previous one.
   h.addAssistant({ input: 50, output: 5 });
   await h.emit("agent_end", { messages: [] });
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  t.mock.timers.tick(150);
   assert.equal(h.sent.length, sentBefore + 1);
 
   // Zero-usage tool turns still trigger automatic continuations.
@@ -570,7 +590,7 @@ test("retried errors, repeated resumes, and running subagents keep continuation 
   await h.emit("agent_start");
   await h.emit("tool_execution_start", { toolName: "read" });
   await h.emit("agent_end", { messages: [] });
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  t.mock.timers.tick(150);
   assert.equal(h.sent.length, sentBefore + 1);
 
   // Pi user aborts carry stopReason="aborted" and must pause the goal instead of restarting it.
@@ -578,7 +598,7 @@ test("retried errors, repeated resumes, and running subagents keep continuation 
   await h.emit("agent_start");
   await h.emit("tool_execution_start", { toolName: "read" });
   await h.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] });
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  t.mock.timers.tick(150);
   assert.equal((await goalNow()).status, "paused");
   assert.equal((await goalNow()).continuationSuppressed?.reason, "interrupted");
   assert.equal(h.sent.length, sentBefore);
@@ -596,5 +616,221 @@ test("retried errors, repeated resumes, and running subagents keep continuation 
   });
   await h.emit("turn_end");
   assert.equal((await goalNow()).tokensUsed, beforeTokens + 100);
+  await h.shutdown();
+});
+
+test("DA-01: input-mode interrupt redirect keeps goal active while genuine abort pauses it", async () => {
+  const { publishSessionLines } = await import("../shared/session-published.ts");
+  const h = harness();
+  await h.emit("session_start", { reason: "startup" });
+  await h.tools.get("create_goal").execute("c1", { objective: "Stay active on redirect" }, undefined, undefined, h.ctx);
+
+  let redirecting = true;
+  const unpublish = publishSessionLines("input-mode:interrupt-redirect", h.ctx.sessionManager, () =>
+    redirecting ? ["pending"] : [],
+  );
+  await h.emit("agent_start");
+  await h.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] });
+  await h.emit("agent_before_settle", { outcome: "aborted" });
+  assert.equal(
+    (await h.tools.get("get_goal").execute("g1", {}, undefined, undefined, h.ctx)).details.goal.status,
+    "active",
+  );
+
+  redirecting = false;
+  await h.emit("agent_start");
+  await h.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] });
+  assert.equal(
+    (await h.tools.get("get_goal").execute("g2", {}, undefined, undefined, h.ctx)).details.goal.status,
+    "paused",
+  );
+  unpublish();
+  await h.shutdown();
+});
+
+test("DA-06 & DA-44: checkpoints account usage before persisting and skip duplicate snapshots", async () => {
+  const h = harness();
+  await h.emit("session_start", { reason: "startup" });
+  await h.tools.get("create_goal").execute("c1", { objective: "Keep every token" }, undefined, undefined, h.ctx);
+  const snapshotsCount = () => h.entries.filter((entry) => entry.customType === "goal-state").length;
+
+  // Back-to-back no-op events do not write duplicate snapshots.
+  const afterCreate = snapshotsCount();
+  await h.emit("turn_start");
+  await h.emit("turn_end");
+  await h.emit("agent_start");
+  await h.emit("tool_execution_start", { toolName: "read" });
+  await h.emit("agent_end", { messages: [] });
+  assert.equal(snapshotsCount(), afterCreate, "unchanged state must not bloat JSONL with duplicate snapshots");
+
+  // Unaccounted usage before update_goal_progress, turn_start, and session_shutdown is preserved across reload.
+  h.entries.push({
+    type: "usage",
+    id: "u-progress",
+    usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: {} },
+  });
+  await h.tools
+    .get("update_goal_progress")
+    .execute(
+      "p1",
+      { items: [{ id: "step1", title: "Check <xml> & evidence", status: "complete", evidence: "ran <cmd>" }] },
+      undefined,
+      undefined,
+      h.ctx,
+    );
+  h.entries.push({
+    type: "usage",
+    id: "u-turn-start",
+    usage: { input: 200, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 250, cost: {} },
+  });
+  await h.emit("turn_start");
+  h.entries.push({
+    type: "usage",
+    id: "u-shutdown",
+    usage: { input: 3000, output: 1000, cacheRead: 0, cacheWrite: 0, totalTokens: 4000, cost: {} },
+  });
+  await h.shutdown();
+
+  // Reload into a fresh session_start from the persisted branch.
+  await h.emit("session_start", { reason: "reload" });
+  const reloaded = (await h.tools.get("get_goal").execute("g1", {}, undefined, undefined, h.ctx)).details.goal;
+  assert.equal(reloaded.tokensUsed, 4400);
+
+  // XML-escapes progress title and evidence in <goal_context>.
+  await h.commands.get("goal").handler("resume", h.ctx);
+  const content = (h.sent.at(-1)?.message as any)?.content as string;
+  assert.match(content, /Check &lt;xml&gt; &amp; evidence/);
+  assert.match(content, /ran &lt;cmd&gt;/);
+  await h.shutdown();
+});
+
+test("DA-35 & DA-44: update_goal guards status transitions, status timer gates ticks, and UI shows banners with evidence", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const h = harness();
+  (h.ctx as any).mode = "tui";
+  let statusWrites = 0;
+  const origSetStatus = h.ui.setStatus.bind(h.ui);
+  h.ui.setStatus = (name: string, value: string | undefined) => {
+    statusWrites += 1;
+    origSetStatus(name, value);
+  };
+
+  await h.emit("session_start", { reason: "startup" });
+  await h.tools.get("create_goal").execute("c1", { objective: "Guarded transitions" }, undefined, undefined, h.ctx);
+  await h.tools
+    .get("update_goal_progress")
+    .execute(
+      "p1",
+      { items: [{ id: "step1", title: "Done step", status: "complete", evidence: "verified" }] },
+      undefined,
+      undefined,
+      h.ctx,
+    );
+
+  // Status timer must NOT tick while idle (activeStartedAt == null) and identical setStatus calls are skipped.
+  const writesBeforeTick = statusWrites;
+  t.mock.timers.tick(5_000);
+  assert.equal(statusWrites, writesBeforeTick, "timer must not tick when activeStartedAt is null");
+
+  // Trigger waiting banner while selected item has evidence, then render TUI panel.
+  await h.emit("agent_start");
+  await h.emit("agent_end", { messages: [] });
+  await h.commands.get("goal").handler("status", h.ctx);
+  const panel = h.customRenders.at(-1)?.join("\n") ?? "";
+  assert.match(panel, /evidence verified/);
+  assert.match(panel, /waiting last turn made no tool-backed progress/);
+
+  // Paused goals cannot be completed or blocked via update_goal.
+  await h.commands.get("goal").handler("pause", h.ctx);
+  await assert.rejects(
+    h.tools.get("update_goal").execute("u1", { status: "complete" }, undefined, undefined, h.ctx),
+    /while its status is paused/,
+  );
+  await assert.rejects(
+    h.tools.get("update_goal").execute("u2", { status: "blocked" }, undefined, undefined, h.ctx),
+    /while its status is paused/,
+  );
+
+  // Budget-limited goals may be marked complete, but not blocked.
+  await h.commands.get("goal").handler("clear", h.ctx);
+  await h.tools
+    .get("create_goal")
+    .execute("c2", { objective: "Budget goal", token_budget: 50 }, undefined, undefined, h.ctx);
+  h.addAssistant({ input: 40, output: 20 });
+  await h.emit("turn_end");
+  await assert.rejects(
+    h.tools.get("update_goal").execute("u3", { status: "blocked" }, undefined, undefined, h.ctx),
+    /while its status is budget_limited/,
+  );
+  const done = await h.tools.get("update_goal").execute("u4", { status: "complete" }, undefined, undefined, h.ctx);
+  assert.equal(done.details.goal.status, "complete");
+  await h.shutdown();
+});
+
+test("property: blocker-streak transitions and usage-accounting reload equivalence (P-10)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let seed = 0x9e3779b9;
+  const nextInt = (max: number) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed % max;
+  };
+
+  const h = harness();
+  await h.emit("session_start", { reason: "startup" });
+  // Pre-creation tokens must stay excluded.
+  h.addAssistant({ input: 500, output: 100 });
+  await h.tools.get("create_goal").execute("c0", { objective: "Property fuzz" }, undefined, undefined, h.ctx);
+
+  let expectedTokens = 0;
+  let usageSeq = 0;
+  let paused = false;
+  for (let step = 0; step < 35; step++) {
+    const op = nextInt(7);
+    if (op === 0) {
+      const tokens = 10 + nextInt(90);
+      h.entries.push({
+        type: "usage",
+        id: `prop-u-${++usageSeq}`,
+        usage: { input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: tokens, cost: {} },
+      });
+      if (!paused) expectedTokens += tokens;
+    } else if (op === 1) {
+      const input = 5 + nextInt(45);
+      const output = 5 + nextInt(45);
+      h.addAssistant({ input, output });
+      if (!paused) expectedTokens += input + output;
+      await h.emit("turn_end");
+    } else if (op === 2 && !paused) {
+      await h.tools
+        .get("update_goal_progress")
+        .execute(
+          `p-${step}`,
+          { items: [{ id: "blk", title: `Blocker ${step % 2}`, status: "blocked" }] },
+          undefined,
+          undefined,
+          h.ctx,
+        );
+    } else if (op === 3 && !paused) {
+      await h.emit("agent_start");
+      await h.emit("tool_execution_start", { toolName: "bash" });
+      await h.emit("agent_end", { messages: [] });
+    } else if (op === 4 && !paused) {
+      await h.commands.get("goal").handler("pause", h.ctx);
+      paused = true;
+    } else if (op === 5 && paused) {
+      await h.commands.get("goal").handler("resume", h.ctx);
+      paused = false;
+    } else if (op === 6) {
+      await h.shutdown();
+      await h.emit("session_start", { reason: "reload" });
+      const snap = (await h.tools.get("get_goal").execute("g", {}, undefined, undefined, h.ctx)).details.goal;
+      assert.equal(snap.tokensUsed, expectedTokens, `step ${step}: reload lost/overcounted tokens`);
+      assert.equal(snap.status, paused ? "paused" : "active");
+    }
+  }
+  await h.shutdown();
+  await h.emit("session_start", { reason: "reload" });
+  const finalGoal = (await h.tools.get("get_goal").execute("gf", {}, undefined, undefined, h.ctx)).details.goal;
+  assert.equal(finalGoal.tokensUsed, expectedTokens);
   await h.shutdown();
 });

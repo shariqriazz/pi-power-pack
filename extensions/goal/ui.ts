@@ -2,6 +2,7 @@ import type { ExtensionCommandContext, KeybindingsManager, Theme } from "@earend
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
+  formatDurationMs,
   frameBottom,
   framedRow,
   frameTop,
@@ -86,13 +87,13 @@ function progressGlyph(item: GoalProgressItem): string {
   }
 }
 
-function formatElapsed(seconds: number): string {
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const remainder = seconds % 60;
-  if (hours > 0) return `${hours}h ${minutes.toString().padStart(2, "0")}m`;
-  if (minutes > 0) return `${minutes}m ${remainder.toString().padStart(2, "0")}s`;
-  return `${remainder}s`;
+function sliceObjectivePreview(objective: string, maxUnits: number): string {
+  const trimmed = objective.trimStart();
+  if (trimmed.length <= maxUnits) return trimmed;
+  let end = maxUnits;
+  const last = trimmed.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return trimmed.slice(0, end);
 }
 
 export class GoalDashboard implements Component {
@@ -195,9 +196,8 @@ export class GoalDashboard implements Component {
 
     const rows = this.tui.terminal.rows || 30;
     const completed = goal.progress.filter((item) => item.status === "complete").length;
-    const current = goal.progress.find((item) => item.status === "in_progress");
     const status = stateLabel(theme, statusState(goal.status), goal.status.replaceAll("_", " "));
-    const elapsed = formatElapsed(this.options.elapsedSeconds(goal));
+    const elapsed = formatDurationMs(this.options.elapsedSeconds(goal) * 1000);
     const titleLeft = theme.fg("accent", theme.bold("Goal control center"));
     const titleRight = `${status}${theme.fg("dim", ` · ${elapsed}`)}`;
     const lines: string[] = [joinSides(`  ${titleLeft}`, `${titleRight}  `, width)];
@@ -231,16 +231,38 @@ export class GoalDashboard implements Component {
 
     lines.push(frameTop(theme, width, "objective"));
     const objectiveWidth = Math.max(10, width - 4);
-    const objectiveLines = wrapTextWithAnsi(oneLine(goal.objective), objectiveWidth).slice(0, 3);
+    const objectivePreview = oneLine(sliceObjectivePreview(goal.objective, Math.max(512, objectiveWidth * 6)));
+    const objectiveLines = wrapTextWithAnsi(objectivePreview, objectiveWidth).slice(0, 3);
     for (const line of objectiveLines) {
       lines.push(framedRow(theme, ` ${theme.fg("text", line)}`, width));
     }
     if (objectiveLines.length === 0) lines.push(framedRow(theme, "", width));
     lines.push(frameBottom(theme, width));
 
-    const chromeRows = lines.length + 5;
-    const detailRows = current || goal.continuationSuppressed || goal.blockedTurnStreak > 0 ? 2 : 0;
-    const listHeight = Math.max(3, rows - chromeRows - detailRows);
+    const detailLines: string[] = [];
+    this.selected = Math.min(this.selected, Math.max(0, goal.progress.length - 1));
+    const selectedItem = goal.progress[this.selected];
+    if (selectedItem?.evidence) {
+      detailLines.push(
+        truncateToWidth(
+          `  ${theme.fg("success", "evidence")} ${theme.fg("muted", oneLine(selectedItem.evidence))}`,
+          width,
+        ),
+      );
+    }
+    if (goal.continuationSuppressed) {
+      detailLines.push(
+        truncateToWidth(
+          `  ${theme.fg("warning", "waiting")} ${theme.fg("muted", oneLine(goal.continuationSuppressed.message))}`,
+          width,
+        ),
+      );
+    } else if (goal.blockedTurnStreak > 0) {
+      detailLines.push(`  ${theme.fg("warning", `blocked gate ${goal.blockedTurnStreak}/3 turns`)}`);
+    }
+
+    const chromeRows = lines.length + 3 + detailLines.length;
+    const listHeight = Math.max(3, rows - chromeRows);
     lines.push(frameTop(theme, width, `checklist · ${completed}/${goal.progress.length}`));
 
     if (goal.progress.length === 0) {
@@ -253,7 +275,6 @@ export class GoalDashboard implements Component {
       );
       for (let index = 1; index < listHeight; index++) lines.push(framedRow(theme, "", width));
     } else {
-      this.selected = Math.min(this.selected, goal.progress.length - 1);
       const viewport = viewportSlice(goal.progress, this.selected, listHeight);
       for (let row = 0; row < listHeight; row++) {
         const item = viewport.items[row];
@@ -273,25 +294,7 @@ export class GoalDashboard implements Component {
       }
     }
     lines.push(frameBottom(theme, width));
-
-    const selectedItem = goal.progress[this.selected];
-    if (selectedItem?.evidence) {
-      lines.push(
-        truncateToWidth(
-          `  ${theme.fg("success", "evidence")} ${theme.fg("muted", oneLine(selectedItem.evidence))}`,
-          width,
-        ),
-      );
-    } else if (goal.continuationSuppressed) {
-      lines.push(
-        truncateToWidth(
-          `  ${theme.fg("warning", "waiting")} ${theme.fg("muted", oneLine(goal.continuationSuppressed.message))}`,
-          width,
-        ),
-      );
-    } else if (goal.blockedTurnStreak > 0) {
-      lines.push(`  ${theme.fg("warning", `blocked gate ${goal.blockedTurnStreak}/3 turns`)}`);
-    }
+    lines.push(...detailLines);
 
     const toggle =
       goal.status === "active"

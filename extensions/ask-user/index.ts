@@ -231,55 +231,145 @@ export class AskUserView implements Focusable {
     }
   }
 
+  private renderOption(
+    option: DisplayOption,
+    index: number,
+    safeWidth: number,
+    inner: number,
+    includeDescription: boolean,
+  ): string[] {
+    const active = index === this.selected;
+    const marker = option.custom ? "✎" : `${index + 1}.`;
+    const prefix = active ? this.theme.fg("accent", "❯") : " ";
+    const out: string[] = [];
+    // Wrap long labels so options that differ only near the end stay distinguishable.
+    const labelLines = wrapTextWithAnsi(oneLine(option.label), Math.max(8, inner - 4));
+    labelLines.forEach((text, lineIndex) => {
+      const label = lineIndex === 0 ? `${prefix} ${marker} ${text}` : `${" ".repeat(marker.length + 3)}${text}`;
+      out.push(
+        padLine(
+          active
+            ? this.theme.bg("selectedBg", this.theme.fg("accent", label))
+            : this.theme.fg(option.custom ? "muted" : "text", label),
+          safeWidth,
+        ),
+      );
+    });
+    if (includeDescription && option.description) {
+      for (const description of wrapTextWithAnsi(oneLine(option.description), Math.max(8, inner - 4))) {
+        out.push(padLine(`      ${this.theme.fg("muted", description)}`, safeWidth));
+      }
+    }
+    return out;
+  }
+
+  private fitOptionsWindow(optionBlocks: string[][], maxOptionLines: number): string[] {
+    const safeMax = Math.max(1, maxOptionLines);
+    const selectedBlock = optionBlocks[this.selected] ?? [];
+    if (selectedBlock.length >= safeMax) {
+      return selectedBlock.slice(0, safeMax);
+    }
+    let start = this.selected;
+    let end = this.selected;
+    let used = selectedBlock.length;
+    while (start > 0 || end < optionBlocks.length - 1) {
+      let expanded = false;
+      if (end < optionBlocks.length - 1 && used + optionBlocks[end + 1]!.length <= safeMax) {
+        end += 1;
+        used += optionBlocks[end]!.length;
+        expanded = true;
+      }
+      if (start > 0 && used + optionBlocks[start - 1]!.length <= safeMax) {
+        start -= 1;
+        used += optionBlocks[start]!.length;
+        expanded = true;
+      }
+      if (!expanded) break;
+    }
+    return optionBlocks.slice(start, end + 1).flat();
+  }
+
   render(width: number): string[] {
     if (this.cachedWidth === width && this.cachedLines) return this.cachedLines;
     const safeWidth = Math.max(1, width);
     const inner = Math.max(1, safeWidth - 4);
+    const rawMaxRows = this.maxRows();
+    const boundedMaxRows = Number.isFinite(rawMaxRows) ? Math.max(4, Math.floor(rawMaxRows)) : Number.POSITIVE_INFINITY;
+    const bodyBudget = Number.isFinite(boundedMaxRows) ? Math.max(1, boundedMaxRows - 3) : Number.POSITIVE_INFINITY;
     const questionLines = wrapTextWithAnsi(this.theme.bold(cleanMultiline(this.question)), inner).map((line) =>
       padLine(`  ${this.theme.fg("text", line)}`, safeWidth),
     );
+    const blank = padLine("", safeWidth);
 
-    const rest: string[] = [padLine("", safeWidth)];
-    this.options.forEach((option, index) => {
-      const active = index === this.selected;
-      const marker = option.custom ? "✎" : `${index + 1}.`;
-      const prefix = active ? this.theme.fg("accent", "❯") : " ";
-      // Wrap long labels so options that differ only near the end stay distinguishable.
-      const labelLines = wrapTextWithAnsi(oneLine(option.label), Math.max(8, inner - 4));
-      labelLines.forEach((text, lineIndex) => {
-        const label = lineIndex === 0 ? `${prefix} ${marker} ${text}` : `${" ".repeat(marker.length + 3)}${text}`;
-        rest.push(
-          padLine(
-            active
-              ? this.theme.bg("selectedBg", this.theme.fg("accent", label))
-              : this.theme.fg(option.custom ? "muted" : "text", label),
-            safeWidth,
-          ),
+    const editorLines = this.editing
+      ? [
+          padLine(`  ${this.theme.fg("muted", "Your answer")}`, safeWidth),
+          ...this.editor.render(Math.max(10, safeWidth - 4)).map((line) => padLine(`  ${line}`, safeWidth)),
+        ]
+      : [];
+
+    const fullOptionLines = this.options.flatMap((option, index) =>
+      this.renderOption(option, index, safeWidth, inner, true),
+    );
+    const fullRest: string[] = [blank, ...fullOptionLines];
+    if (this.editing) {
+      fullRest.push(blank, ...editorLines);
+    }
+    fullRest.push(blank);
+
+    let rest = fullRest;
+    if (1 + rest.length > bodyBudget) {
+      if (this.editing) {
+        // Collapse unselected options first so the active custom editor always stays visible.
+        const selectedOption = this.options[this.selected];
+        const selectedOptionLines = selectedOption
+          ? this.renderOption(selectedOption, this.selected, safeWidth, inner, false)
+          : [];
+        const compactWithSelected = [blank, ...selectedOptionLines, blank, ...editorLines];
+        if (1 + compactWithSelected.length <= bodyBudget) {
+          rest = compactWithSelected;
+        } else if (1 + editorLines.length + 1 <= bodyBudget) {
+          rest = [blank, ...editorLines];
+        } else if (1 + editorLines.length <= bodyBudget) {
+          rest = editorLines;
+        } else {
+          // Keep at least 1 question line and the active tail of the editor.
+          const editorCap = Math.max(1, bodyBudget - 1);
+          rest = editorLines.slice(Math.max(0, editorLines.length - editorCap));
+        }
+      } else {
+        // First hide descriptions on unselected options, then all descriptions/spacers, then window options.
+        const selectedDescOptions = this.options.flatMap((option, index) =>
+          this.renderOption(option, index, safeWidth, inner, index === this.selected),
         );
-      });
-      if (option.description) {
-        for (const description of wrapTextWithAnsi(oneLine(option.description), Math.max(8, inner - 4))) {
-          rest.push(padLine(`      ${this.theme.fg("muted", description)}`, safeWidth));
+        const withSelectedDesc = [blank, ...selectedDescOptions, blank];
+        if (1 + withSelectedDesc.length <= bodyBudget) {
+          rest = withSelectedDesc;
+        } else {
+          const compactBlocks = this.options.map((option, index) =>
+            this.renderOption(option, index, safeWidth, inner, false),
+          );
+          const compactFlat = compactBlocks.flat();
+          if (1 + compactFlat.length + 2 <= bodyBudget) {
+            rest = [blank, ...compactFlat, blank];
+          } else if (1 + compactFlat.length <= bodyBudget) {
+            rest = compactFlat;
+          } else {
+            const reservedQuestion = Math.min(questionLines.length, Math.max(1, Math.floor(bodyBudget / 3)));
+            const optionBudget = Math.max(1, bodyBudget - reservedQuestion);
+            rest = this.fitOptionsWindow(compactBlocks, optionBudget);
+          }
         }
       }
-    });
-    if (this.editing) {
-      rest.push(padLine("", safeWidth));
-      rest.push(padLine(`  ${this.theme.fg("muted", "Your answer")}`, safeWidth));
-      for (const line of this.editor.render(Math.max(10, safeWidth - 4))) {
-        rest.push(padLine(`  ${line}`, safeWidth));
-      }
     }
-    rest.push(padLine("", safeWidth));
 
     // Keep the choices, editor, and controls on screen; a long question scrolls.
-    const questionRoom = this.maxRows() - rest.length - 3;
+    const questionRoom = Math.max(1, bodyBudget - rest.length);
     let visibleQuestion = questionLines;
     let scrollHint = "";
     if (questionLines.length > questionRoom) {
-      const room = Math.max(1, questionRoom);
-      this.questionOffset = Math.min(this.questionOffset, Math.max(0, questionLines.length - room));
-      visibleQuestion = questionLines.slice(this.questionOffset, this.questionOffset + room);
+      this.questionOffset = Math.min(this.questionOffset, Math.max(0, questionLines.length - questionRoom));
+      visibleQuestion = questionLines.slice(this.questionOffset, this.questionOffset + questionRoom);
       scrollHint = `pgup/pgdn question ${this.questionOffset + 1}-${this.questionOffset + visibleQuestion.length}/${questionLines.length} · `;
     }
 
@@ -305,12 +395,51 @@ export class AskUserView implements Focusable {
   }
 }
 
+async function openRpcQuestion(
+  ctx: ExtensionContext,
+  question: string,
+  options: DisplayOption[],
+  signal: AbortSignal | undefined,
+): Promise<Selection | null> {
+  if (signal?.aborted) return null;
+  const used = new Set<string>();
+  const items = options.map((option, index) => {
+    const base = option.description
+      ? `${oneLine(option.label)} — ${oneLine(option.description)}`
+      : oneLine(option.label);
+    let text = base;
+    if (used.has(text)) {
+      text = option.custom ? `${base} (custom)` : `${index + 1}. ${base}`;
+    }
+    used.add(text);
+    return { text, option, index };
+  });
+  const picked = await ctx.ui.select(
+    question,
+    items.map((item) => item.text),
+    { signal, blockedKind: "question" },
+  );
+  if (picked === undefined || signal?.aborted) return null;
+  const match = items.find((item) => item.text === picked);
+  if (!match) return null;
+  if (!match.option.custom) {
+    return { answer: match.option.label, custom: false, optionIndex: match.index + 1 };
+  }
+  const typed = await ctx.ui.input(question, "Write your answer…", { signal, blockedKind: "question" });
+  if (typed === undefined || signal?.aborted) return null;
+  const answer = cleanMultiline(typed).slice(0, MAX_ANSWER_LENGTH);
+  return answer ? { answer, custom: true } : null;
+}
+
 async function openQuestion(
   ctx: ExtensionContext,
   question: string,
   options: DisplayOption[],
   signal: AbortSignal | undefined,
 ): Promise<Selection | null> {
+  if (ctx.mode === "rpc" && ctx.hasUI) {
+    return openRpcQuestion(ctx, question, options, signal);
+  }
   if (ctx.mode !== "tui") return null;
   return ctx.ui.custom<Selection | null>(
     (tui, theme, _keybindings, done) => {
@@ -356,6 +485,10 @@ async function openQuestion(
         anchor: "center",
         margin: 1,
       },
+      blocked: {
+        kind: "question",
+        message: oneLine(question).slice(0, 120),
+      },
     },
   );
 }
@@ -375,7 +508,7 @@ export default function askUserExtension(pi: ExtensionAPI) {
     parameters: AskUserParameters,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const normalized = normalizeQuestionInput(params.question, params.options);
-      if (ctx.mode !== "tui") {
+      if (ctx.mode !== "tui" && !(ctx.mode === "rpc" && ctx.hasUI)) {
         return {
           content: [
             {
@@ -421,9 +554,11 @@ export default function askUserExtension(pi: ExtensionAPI) {
       const errorText = result.content.find((item) => item.type === "text")?.text ?? "invalid question";
       const text = context.isError
         ? `${theme.fg("error", "● not asked")} ${theme.fg("muted", oneLine(errorText))}`
-        : !details || details.cancelled
-          ? theme.fg("warning", "● dismissed")
-          : `${theme.fg("success", "● answered")} ${theme.fg("accent", oneLine(details.answer ?? ""))}`;
+        : details?.unavailable
+          ? theme.fg("warning", "● unavailable")
+          : !details || details.cancelled
+            ? theme.fg("warning", "● dismissed")
+            : `${theme.fg("success", "● answered")} ${theme.fg("accent", oneLine(details.answer ?? ""))}`;
       return { render: (width: number) => [truncateToWidth(text, width)], invalidate() {} };
     },
   });

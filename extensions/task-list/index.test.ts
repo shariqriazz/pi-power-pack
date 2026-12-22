@@ -113,6 +113,12 @@ test("registers a whole-list tool, a narrow trigger, and /tasks", () => {
   assert.ok(tool);
   assert.ok(h.commands.has("tasks"));
   assert.equal(tool.exposure, "model-only");
+  assert.deepEqual(tool.annotations, {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  });
   assert.match(tool.description, /replaces the whole list/);
   assert.match(
     tool.description,
@@ -284,4 +290,114 @@ test("dashboard remains width-safe and exposes direct task controls", () => {
   assert.match(lines.join("\n"), /Inspect the implementation/);
   dashboard.handleInput(" ");
   assert.deepEqual(actions[0], { kind: "status", id: "inspect", status: "completed" });
+});
+
+test("dashboard inline mutations keep selection and showFinished filter intact (DA-33)", async () => {
+  const h = harness();
+  await h.emit("session_start", { reason: "startup" });
+  await h.tools.get("task_list").execute(
+    "t1",
+    {
+      tasks: [
+        { id: "done1", content: "Already finished", status: "completed", priority: "medium" },
+        { id: "second", content: "Active work", status: "in_progress", priority: "medium" },
+        { id: "third", content: "Follow-up task", status: "pending", priority: "medium" },
+      ],
+    },
+    undefined,
+    undefined,
+    h.ctx,
+  );
+
+  let opens = 0;
+  h.ui.custom = async (factory: any) => {
+    opens += 1;
+    let resolved: any;
+    const component = factory({ terminal: { rows: 28 }, requestRender() {} }, h.theme, h.keybindings, (action: any) => {
+      resolved = action;
+    });
+    if (opens === 1) {
+      // Hide completed -> [second, third]; move to third; cycle priority twice (medium -> low -> high); open edit modal.
+      component.handleInput("h");
+      component.handleInput("j");
+      component.handleInput("p");
+      component.handleInput("p");
+      assert.equal(resolved, undefined, "inline priority mutations must not close the dashboard");
+      component.handleInput("e");
+    } else {
+      // After edit modal returns, showFinished=false and selectedId=third must be preserved!
+      const rendered = component.render(100).join("\n");
+      assert.doesNotMatch(rendered, /\[done1\]/);
+      assert.match(rendered, /❯.*\[third\]/);
+      component.handleInput("q");
+    }
+    return resolved ?? { kind: "close" };
+  };
+  (h.ui as any).editor = async (_title: string, value: string) => `${value} (edited)`;
+
+  await h.commands.get("tasks").handler("", h.ctx);
+  assert.equal(opens, 2);
+  const current = (await h.tools.get("task_list").execute("t2", {}, undefined, undefined, h.ctx)).details.state;
+  assert.equal(current.tasks[0].priority, "medium", "hidden completed task must remain untouched");
+  assert.equal(current.tasks[2].priority, "high", "third task should cycle medium -> low -> high");
+  assert.equal(current.tasks[2].content, "Follow-up task (edited)");
+  await h.emit("session_shutdown");
+});
+
+test("property: whole-list discipline, literal preservation, restore round-trip, and compaction injection", async () => {
+  let seed = 0x13579bdf;
+  const nextInt = (max: number) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed % max;
+  };
+  const statuses = ["pending", "in_progress", "completed", "blocked", "cancelled"] as const;
+  const priorities = ["high", "medium", "low"] as const;
+
+  const h = harness();
+  await h.emit("session_start", { reason: "startup" });
+  const tool = h.tools.get("task_list");
+
+  for (let trial = 0; trial < 40; trial++) {
+    const count = nextInt(6);
+    const tasks = Array.from({ length: count }, (_, idx) => ({
+      id: `item_${trial}_${idx}`,
+      content: `Run  ﬁx-${trial}-${idx}  --flag`,
+      status: statuses[nextInt(statuses.length)]!,
+      priority: priorities[nextInt(priorities.length)]!,
+      note: nextInt(2) === 0 ? `keep  ﬁ  note-${idx}` : undefined,
+    }));
+
+    const hasPending = tasks.some((t) => t.status === "pending");
+    const hasInProgress = tasks.some((t) => t.status === "in_progress");
+    if (hasPending && !hasInProgress) {
+      await assert.rejects(tool.execute(`t${trial}`, { tasks }, undefined, undefined, h.ctx), /must be in_progress/);
+      continue;
+    }
+
+    const res = await tool.execute(`t${trial}`, { tasks }, undefined, undefined, h.ctx);
+    const saved = res.details.state;
+    // Exact literal preservation.
+    for (let idx = 0; idx < tasks.length; idx++) {
+      assert.equal(saved.tasks[idx].content, tasks[idx]!.content);
+      assert.equal(saved.tasks[idx].note, tasks[idx]!.note);
+    }
+    // Round-trip restore from branch entries.
+    const restored = restoreTaskList(h.ctx as never);
+    assert.deepEqual(restored, saved);
+
+    // Compaction injection oracle.
+    const active = tasks.some((t) => t.status === "pending" || t.status === "in_progress" || t.status === "blocked");
+    const emptyContext = await h.emit("context", { messages: [] });
+    if (active) {
+      assert.match(
+        String(emptyContext.messages.at(-1).content),
+        new RegExp(`<task_list_state revision="${saved.revision}">`),
+      );
+    } else {
+      assert.equal(emptyContext, undefined);
+    }
+    const latestVisible = [{ role: "toolResult", toolName: "task_list", details: res.details }];
+    assert.equal(await h.emit("context", { messages: latestVisible }), undefined);
+  }
+  await h.emit("session_shutdown");
 });

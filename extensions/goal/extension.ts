@@ -16,14 +16,20 @@ import type {
 } from "./types.ts";
 import { readSessionLines, RUNNING_SUBAGENTS, sessionKeyOf } from "../shared/session-published.ts";
 
+const INTERRUPT_REDIRECT_KEY = "input-mode:interrupt-redirect";
+
 const STATUS_ONLY_TOOL_NAMES = new Set([
   "get_goal",
-  "check_agent",
-  "list_agents",
-  "list_agent_profiles",
-  "wait_agent",
-  "list_terminals",
+  "update_goal_progress",
+  "task_list",
+  "check_subagent",
+  "list_subagents",
+  "list_subagent_profiles",
+  "wait_subagent",
+  "bg_list_terminals",
 ]);
+
+const STATUS_UNSET = Symbol("goal-status-unset");
 
 function blockerSignature(progress: ReadonlyArray<GoalProgressItem>): string {
   return progress
@@ -36,6 +42,8 @@ function blockerSignature(progress: ReadonlyArray<GoalProgressItem>): string {
 export default function goalExtension(pi: ExtensionAPI) {
   let goal: GoalState | null = null;
   let lastContextText: string | null = null;
+  let lastPersistedKey: string | null = null;
+  let lastStatusText: string | undefined | typeof STATUS_UNSET = STATUS_UNSET;
   let continuationTimer: ReturnType<typeof setTimeout> | undefined;
   let statusTimer: ReturnType<typeof setInterval> | undefined;
   let lastCtx: ExtensionContext | null = null;
@@ -45,6 +53,10 @@ export default function goalExtension(pi: ExtensionAPI) {
   // Pi creates a fresh context object for every event, so continuation timers
   // are tied to this branch generation instead of context identity.
   let branchGeneration = 0;
+
+  function isInterruptRedirect(ctx: ExtensionContext): boolean {
+    return readSessionLines(INTERRUPT_REDIRECT_KEY, sessionKeyOf(ctx)).length > 0;
+  }
 
   function nowSeconds(): number {
     return Math.floor(Date.now() / 1000);
@@ -70,9 +82,51 @@ export default function goalExtension(pi: ExtensionAPI) {
     };
   }
 
-  function persist() {
-    if (!lastCtx || !goalsSupported(lastCtx)) return;
-    pi.appendEntry(STATE_ENTRY, { goal: cloneGoal() } satisfies GoalSnapshot);
+  function snapshotKey(target: GoalState | null): string {
+    if (!target) return "null";
+    return JSON.stringify({
+      id: target.id,
+      objective: target.objective,
+      status: target.status,
+      tokenBudget: target.tokenBudget,
+      tokensUsed: target.tokensUsed,
+      timeUsedSeconds: target.timeUsedSeconds,
+      createdAt: target.createdAt,
+      progress: target.progress.map((item) => ({
+        id: item.id,
+        title: item.title,
+        status: item.status,
+        evidence: item.evidence ?? null,
+      })),
+      blockedTurnStreak: target.blockedTurnStreak,
+      blockedSignature: target.blockedSignature,
+      continuationSuppressed: target.continuationSuppressed
+        ? { reason: target.continuationSuppressed.reason, message: target.continuationSuppressed.message }
+        : null,
+    });
+  }
+
+  function persist(ctx?: ExtensionContext): boolean {
+    const target = ctx ?? lastCtx;
+    if (!target || !goalsSupported(target)) return false;
+    const nextGoal = cloneGoal();
+    const key = snapshotKey(nextGoal);
+    if (key === lastPersistedKey) return false;
+    lastPersistedKey = key;
+    pi.appendEntry(STATE_ENTRY, { goal: nextGoal } satisfies GoalSnapshot);
+    return true;
+  }
+
+  function checkpointGoal(ctx: ExtensionContext, mutator?: (current: GoalState) => void): boolean {
+    const recovered = accountAssistantEntries(ctx);
+    if (!goal) return false;
+    if (mutator) {
+      mutator(goal);
+      goal.updatedAt = nowSeconds();
+    }
+    const persisted = persist(ctx);
+    if (mutator || recovered > 0 || persisted) updateStatus(ctx);
+    return persisted;
   }
 
   function goalsSupported(ctx: ExtensionContext) {
@@ -107,6 +161,7 @@ export default function goalExtension(pi: ExtensionAPI) {
         accountedAssistantEntries.add(entry.id);
       }
     }
+    lastPersistedKey = snapshotIndex >= 0 ? snapshotKey(goal) : null;
   }
 
   function normalizeGoal(input: GoalState): GoalState | null {
@@ -159,7 +214,7 @@ export default function goalExtension(pi: ExtensionAPI) {
         suppression &&
         ["no_tool_progress", "interrupted", "error"].includes(suppression.reason) &&
         typeof suppression.message === "string"
-          ? { reason: suppression.reason, message: suppression.message, at: suppression.at }
+          ? { reason: suppression.reason, message: suppression.message }
           : null,
     };
   }
@@ -227,61 +282,62 @@ export default function goalExtension(pi: ExtensionAPI) {
   function setGoal(next: GoalState | null, ctx?: ExtensionContext) {
     goal = next;
     lastContextText = null;
-    persist();
-    updateStatus(ctx ?? lastCtx ?? undefined);
-  }
-
-  function updateGoal(mutator: (goal: GoalState) => void, ctx?: ExtensionContext) {
-    if (!goal) return;
-    mutator(goal);
-    goal.updatedAt = nowSeconds();
-    persist();
+    persist(ctx);
     updateStatus(ctx ?? lastCtx ?? undefined);
   }
 
   function updateStatus(ctx?: ExtensionContext) {
     syncStatusTimer(ctx);
     if (!ctx?.hasUI) return;
-    if (!goal) {
-      ctx.ui.setStatus("goal", undefined);
-      return;
-    }
-    const usage = goal.tokenBudget
-      ? ` (${formatTokens(goal.tokensUsed)} / ${formatTokens(goal.tokenBudget)})`
-      : ` (${formatElapsed(currentElapsed(goal))})`;
-    const completedItems = goal.progress.filter((item) => item.status === "complete").length;
-    const progress = goal.progress.length > 0 ? ` · ${completedItems}/${goal.progress.length}` : "";
-    const text =
-      goal.status === "active"
-        ? goal.continuationSuppressed
-          ? `Goal waiting${progress} (${goal.continuationSuppressed.message}; /goal resume)`
-          : `Pursuing goal${progress}${usage}`
-        : goal.status === "paused"
-          ? "Goal paused (/goal resume)"
-          : goal.status === "blocked"
-            ? "Goal blocked (/goal resume)"
-            : goal.status === "usage_limited"
-              ? "Goal usage limited (/goal resume)"
-              : goal.status === "budget_limited"
-                ? `Goal budget reached${goal.tokenBudget ? ` (${formatTokens(goal.tokensUsed)} / ${formatTokens(goal.tokenBudget)} tokens)` : ""}`
-                : `Goal complete (${goal.tokenBudget ? `${formatTokens(goal.tokensUsed)} tokens` : formatElapsed(currentElapsed(goal))})`;
-    const state =
-      goal.status === "complete"
-        ? "success"
-        : goal.status === "active" && !goal.continuationSuppressed
-          ? "active"
+    let nextStatus: string | undefined;
+    if (goal) {
+      const usage = goal.tokenBudget
+        ? ` (${formatTokens(goal.tokensUsed)} / ${formatTokens(goal.tokenBudget)})`
+        : ` (${formatElapsed(currentElapsed(goal))})`;
+      const completedItems = goal.progress.filter((item) => item.status === "complete").length;
+      const progress = goal.progress.length > 0 ? ` · ${completedItems}/${goal.progress.length}` : "";
+      const text =
+        goal.status === "active"
+          ? goal.continuationSuppressed
+            ? `Goal waiting${progress} (${goal.continuationSuppressed.message}; /goal resume)`
+            : `Pursuing goal${progress}${usage}`
           : goal.status === "paused"
-            ? "muted"
-            : "warning";
-    ctx.ui.setStatus("goal", stateLabel(ctx.ui.theme, state, text));
+            ? "Goal paused (/goal resume)"
+            : goal.status === "blocked"
+              ? "Goal blocked (/goal resume)"
+              : goal.status === "usage_limited"
+                ? "Goal usage limited (/goal resume)"
+                : goal.status === "budget_limited"
+                  ? `Goal budget reached${goal.tokenBudget ? ` (${formatTokens(goal.tokensUsed)} / ${formatTokens(goal.tokenBudget)} tokens)` : ""}`
+                  : `Goal complete (${goal.tokenBudget ? `${formatTokens(goal.tokensUsed)} tokens` : formatElapsed(currentElapsed(goal))})`;
+      const state =
+        goal.status === "complete"
+          ? "success"
+          : goal.status === "active" && !goal.continuationSuppressed
+            ? "active"
+            : goal.status === "paused"
+              ? "muted"
+              : "warning";
+      nextStatus = stateLabel(ctx.ui.theme, state, text);
+    }
+    if (nextStatus === lastStatusText) return;
+    lastStatusText = nextStatus;
+    ctx.ui.setStatus("goal", nextStatus);
   }
 
   function syncStatusTimer(ctx?: ExtensionContext) {
-    if (statusTimer && (!goal || goal.status !== "active" || !ctx?.hasUI)) {
+    const shouldTick = Boolean(
+      goal?.status === "active" &&
+      goal.tokenBudget == null &&
+      !goal.continuationSuppressed &&
+      goal.activeStartedAt != null &&
+      ctx?.hasUI,
+    );
+    if (statusTimer && !shouldTick) {
       clearInterval(statusTimer);
       statusTimer = undefined;
     }
-    if (!statusTimer && goal?.status === "active" && ctx?.hasUI) {
+    if (!statusTimer && shouldTick && ctx) {
       statusTimer = setInterval(() => updateStatus(lastCtx ?? ctx), 1000);
       statusTimer.unref?.();
     }
@@ -294,9 +350,12 @@ export default function goalExtension(pi: ExtensionAPI) {
 
   function accountElapsed() {
     if (!goal || goal.status !== "active" || goal.activeStartedAt == null) return;
-    goal.timeUsedSeconds = currentElapsed(goal);
+    const nextElapsed = currentElapsed(goal);
     goal.activeStartedAt = null;
-    goal.updatedAt = nowSeconds();
+    if (nextElapsed !== goal.timeUsedSeconds) {
+      goal.timeUsedSeconds = nextElapsed;
+      goal.updatedAt = nowSeconds();
+    }
   }
 
   function usageTokens(usage?: AssistantMessage["usage"]): number {
@@ -335,15 +394,13 @@ export default function goalExtension(pi: ExtensionAPI) {
 
   function stopGoal(status: "blocked" | "usage_limited", ctx: ExtensionContext) {
     if (!goal || goal.status !== "active") return;
-    accountAssistantEntries(ctx);
-    accountElapsed();
     cancelContinuation();
-    goal.status = status;
-    goal.activeStartedAt = null;
-    goal.continuationSuppressed = null;
-    goal.updatedAt = nowSeconds();
-    persist();
-    updateStatus(ctx);
+    checkpointGoal(ctx, (current) => {
+      accountElapsed();
+      current.status = status;
+      current.activeStartedAt = null;
+      current.continuationSuppressed = null;
+    });
   }
 
   function suppressContinuation(
@@ -353,37 +410,33 @@ export default function goalExtension(pi: ExtensionAPI) {
   ) {
     if (!goal || goal.status !== "active") return;
     cancelContinuation();
-    goal.continuationSuppressed = { reason, message, at: nowSeconds() };
-    goal.updatedAt = nowSeconds();
-    persist();
-    updateStatus(ctx);
+    checkpointGoal(ctx, (current) => {
+      current.continuationSuppressed = { reason, message };
+    });
   }
 
   function pauseAfterRun(reason: "interrupted" | "error", message: string, ctx: ExtensionContext) {
     if (!goal || goal.status !== "active") return;
-    accountAssistantEntries(ctx);
-    accountElapsed();
     cancelContinuation();
-    goal.status = "paused";
-    goal.activeStartedAt = null;
-    goal.continuationSuppressed = { reason, message, at: nowSeconds() };
-    goal.updatedAt = nowSeconds();
-    persist();
-    updateStatus(ctx);
+    checkpointGoal(ctx, (current) => {
+      accountElapsed();
+      current.status = "paused";
+      current.activeStartedAt = null;
+      current.continuationSuppressed = { reason, message };
+    });
   }
 
   function maybeApplyBudgetLimit(ctx: ExtensionContext): boolean {
     if (!goal || goal.status !== "active" || goal.tokenBudget == null || goal.tokensUsed < goal.tokenBudget) {
       return false;
     }
-    accountElapsed();
     cancelContinuation();
-    goal.status = "budget_limited";
-    goal.activeStartedAt = null;
-    goal.continuationSuppressed = null;
-    goal.updatedAt = nowSeconds();
-    persist();
-    updateStatus(ctx);
+    checkpointGoal(ctx, (current) => {
+      accountElapsed();
+      current.status = "budget_limited";
+      current.activeStartedAt = null;
+      current.continuationSuppressed = null;
+    });
     sendGoalContext("budget_limited");
     return true;
   }
@@ -422,6 +475,49 @@ export default function goalExtension(pi: ExtensionAPI) {
     return `${lines.join("\n")}\n\n${commands}`;
   }
 
+  function clearGoalState(ctx: ExtensionCommandContext) {
+    accountAssistantEntries(ctx);
+    accountElapsed();
+    cancelContinuation();
+    setGoal(null, ctx);
+    ctx.ui.notify("Goal cleared", "info");
+  }
+
+  function pauseGoal(ctx: ExtensionCommandContext) {
+    cancelContinuation();
+    checkpointGoal(ctx, (current) => {
+      accountElapsed();
+      current.status = "paused";
+      current.activeStartedAt = null;
+      current.continuationSuppressed = null;
+    });
+    ctx.ui.notify("Goal paused", "info");
+  }
+
+  async function editGoal(ctx: ExtensionCommandContext) {
+    if (!goal) return;
+    const objective = await ctx.ui.editor("Edit goal", goal.objective);
+    if (objective == null) return;
+    const error = ensureObjectiveAllowed(objective);
+    if (error) {
+      ctx.ui.notify(error, "error");
+      return;
+    }
+    const wasActiveTurn = !ctx.isIdle();
+    checkpointGoal(ctx, (current) => {
+      accountElapsed();
+      current.objective = objective.trim();
+      if (current.status === "complete") current.status = "active";
+      if (current.status === "active" && wasActiveTurn) current.activeStartedAt = nowSeconds();
+      current.continuationSuppressed = null;
+      current.progress = [];
+      current.blockedTurnStreak = 0;
+      current.blockedSignature = null;
+    });
+    ctx.ui.notify("Goal updated", "info");
+    sendGoalContext("updated");
+  }
+
   async function showGoalPanel(ctx: ExtensionCommandContext) {
     if (ctx.mode !== "tui") {
       ctx.ui.notify(goal ? goalSummary(goal) : "No goal is currently set.", "info");
@@ -440,24 +536,12 @@ export default function goalExtension(pi: ExtensionAPI) {
         "This removes the objective, checklist, and accumulated goal accounting from this session.",
       );
       if (!confirmed) return;
-      accountAssistantEntries(ctx);
-      accountElapsed();
-      cancelContinuation();
-      setGoal(null, ctx);
-      ctx.ui.notify("Goal cleared", "info");
+      clearGoalState(ctx);
       return;
     }
 
     if (action === "pause") {
-      accountAssistantEntries(ctx);
-      accountElapsed();
-      cancelContinuation();
-      updateGoal((current) => {
-        current.status = "paused";
-        current.activeStartedAt = null;
-        current.continuationSuppressed = null;
-      }, ctx);
-      ctx.ui.notify("Goal paused", "info");
+      pauseGoal(ctx);
       return;
     }
 
@@ -466,32 +550,7 @@ export default function goalExtension(pi: ExtensionAPI) {
       return;
     }
 
-    const objective = await ctx.ui.editor("Edit goal", goal.objective);
-    if (objective == null) return;
-    const error = ensureObjectiveAllowed(objective);
-    if (error) {
-      ctx.ui.notify(error, "error");
-      return;
-    }
-    accountAssistantEntries(ctx);
-    accountElapsed();
-    const wasActiveTurn = !ctx.isIdle();
-    updateGoal((current) => {
-      current.objective = objective.trim();
-      if (current.status === "complete") current.status = "active";
-      if (
-        current.status === "budget_limited" &&
-        (current.tokenBudget == null || current.tokensUsed < current.tokenBudget)
-      )
-        current.status = "active";
-      if (current.status === "active" && wasActiveTurn) current.activeStartedAt = nowSeconds();
-      current.continuationSuppressed = null;
-      current.progress = [];
-      current.blockedTurnStreak = 0;
-      current.blockedSignature = null;
-    }, ctx);
-    ctx.ui.notify("Goal updated", "info");
-    sendGoalContext("updated");
+    await editGoal(ctx);
   }
 
   function statusLabel(status: GoalStatus): string {
@@ -550,7 +609,7 @@ export default function goalExtension(pi: ExtensionAPI) {
         ? goal.progress
             .map(
               (item) =>
-                `- ${item.id}: ${item.status} — ${item.title}${item.evidence ? ` — evidence: ${item.evidence}` : ""}`,
+                `- ${escapeXml(item.id)}: ${item.status} — ${escapeXml(item.title)}${item.evidence ? ` — evidence: ${escapeXml(item.evidence)}` : ""}`,
             )
             .join("\n")
         : "- No checklist yet.";
@@ -679,15 +738,15 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
   /** One resume transition for the command, the dashboard, and the startup prompt. */
   function resumeGoal(ctx: ExtensionContext) {
     if (!goal) return;
-    accountAssistantEntries(ctx);
-    const budgetReached = goal.tokenBudget != null && goal.tokensUsed >= goal.tokenBudget;
-    updateGoal((current) => {
+    let budgetReached = false;
+    checkpointGoal(ctx, (current) => {
+      budgetReached = current.tokenBudget != null && current.tokensUsed >= current.tokenBudget;
       current.status = budgetReached ? "budget_limited" : "active";
       current.activeStartedAt = !budgetReached && !ctx.isIdle() ? nowSeconds() : null;
       current.continuationSuppressed = null;
       current.blockedTurnStreak = 0;
       current.blockedSignature = null;
-    }, ctx);
+    });
     if (ctx.hasUI) ctx.ui.notify(budgetReached ? "Goal remains limited by budget" : "Goal active", "info");
     // The duplicate check guards automatic continuations; an explicit resume must always send.
     lastContextText = null;
@@ -731,12 +790,12 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
 
   pi.on("session_start", async (event, ctx) => {
     lastCtx = ctx;
+    lastStatusText = STATUS_UNSET;
     branchGeneration++;
     cancelContinuation();
     syncToolVisibility(ctx);
     restoreFromSession(ctx);
-    const recoveredTokens = accountAssistantEntries(ctx);
-    if (recoveredTokens > 0 && goal) persist();
+    checkpointGoal(ctx);
     if (maybeApplyBudgetLimit(ctx)) return;
     updateStatus(ctx);
     if (!goalsSupported(ctx)) return;
@@ -772,17 +831,17 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
   pi.on("turn_start", async (_event, ctx) => {
     lastCtx = ctx;
     if (goal?.status === "active") {
-      if (goal.continuationSuppressed) goal.continuationSuppressed = null;
-      if (goal.activeStartedAt == null) goal.activeStartedAt = nowSeconds();
-      persist();
+      checkpointGoal(ctx, (current) => {
+        if (current.continuationSuppressed) current.continuationSuppressed = null;
+        if (current.activeStartedAt == null) current.activeStartedAt = nowSeconds();
+      });
       updateStatus(ctx);
     }
   });
 
   pi.on("turn_end", async (_event, ctx) => {
     lastCtx = ctx;
-    accountAssistantEntries(ctx);
-    if (goal) persist();
+    checkpointGoal(ctx);
     if (maybeApplyBudgetLimit(ctx)) return;
     updateStatus(ctx);
   });
@@ -792,9 +851,9 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
     runActive = false;
     accountAssistantEntries(ctx);
     accountElapsed();
-    if (goal) persist();
     if (maybeApplyBudgetLimit(ctx)) return;
     if (!goal || goal.status !== "active") {
+      checkpointGoal(ctx);
       updateStatus(ctx);
       return;
     }
@@ -803,14 +862,19 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
       .reverse()
       .find((message: { role?: string }) => message?.role === "assistant") as
       { stopReason?: string; errorMessage?: string } | undefined;
-    const runError = lastAssistant?.stopReason === "error" ? (lastAssistant.errorMessage ?? "") : "";
-    if (lastAssistant?.stopReason === "aborted" || /abort|interrupt|cancel/i.test(runError)) {
-      pauseAfterRun("interrupted", "run interrupted", ctx);
+    if (lastAssistant?.stopReason === "aborted") {
+      if (!isInterruptRedirect(ctx)) {
+        pauseAfterRun("interrupted", "run interrupted", ctx);
+      } else {
+        checkpointGoal(ctx);
+        updateStatus(ctx);
+      }
       return;
     }
     // agent_end fires before Pi retries a failed request, so an error here is not final. It must not
     // count as a blocked or no-progress turn; agent_before_settle classifies it after the retries.
     if (lastAssistant?.stopReason === "error") {
+      checkpointGoal(ctx);
       updateStatus(ctx);
       return;
     }
@@ -830,21 +894,21 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
       return;
     }
     goal.continuationSuppressed = null;
-    persist();
+    checkpointGoal(ctx);
     updateStatus(ctx);
     scheduleContinuation(ctx);
   });
 
   // /tree moves to another branch; its goal state, not this one's, applies now.
   // The old branch was persisted at every change, and writing here would land
-  // on the new leaf, so restore without persisting.
+  // on the new leaf, so restore without persisting unless new usage appeared.
   pi.on("session_tree", async (_event, ctx) => {
     lastCtx = ctx;
     branchGeneration++;
     cancelContinuation();
     runMadeToolCall = false;
     restoreFromSession(ctx);
-    if (accountAssistantEntries(ctx) > 0 && goal) persist();
+    checkpointGoal(ctx);
     if (maybeApplyBudgetLimit(ctx)) return;
     updateStatus(ctx);
   });
@@ -856,7 +920,9 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
     runActive = false;
     if (!goal || goal.status !== "active") return;
     if (event.outcome === "aborted") {
-      pauseAfterRun("interrupted", "run interrupted", ctx);
+      if (!isInterruptRedirect(ctx)) {
+        pauseAfterRun("interrupted", "run interrupted", ctx);
+      }
       return;
     }
     if (event.outcome !== "error") return;
@@ -897,7 +963,8 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
       statusTimer = undefined;
     }
     accountElapsed();
-    if (goal) persist();
+    checkpointGoal(ctx);
+    lastStatusText = STATUS_UNSET;
   });
 
   pi.registerCommand("goal", {
@@ -932,26 +999,14 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
             ctx.ui.notify("No goal to clear. This session does not currently have a goal.", "info");
             return;
           }
-          accountAssistantEntries(ctx);
-          accountElapsed();
-          cancelContinuation();
-          setGoal(null, ctx);
-          ctx.ui.notify("Goal cleared", "info");
+          clearGoalState(ctx);
           return;
         case "pause":
           if (!goal) {
             ctx.ui.notify("No goal is currently set.", "warning");
             return;
           }
-          accountAssistantEntries(ctx);
-          accountElapsed();
-          cancelContinuation();
-          updateGoal((current) => {
-            current.status = "paused";
-            current.activeStartedAt = null;
-            current.continuationSuppressed = null;
-          }, ctx);
-          ctx.ui.notify("Goal paused", "info");
+          pauseGoal(ctx);
           return;
         case "resume":
           if (!goal) {
@@ -969,32 +1024,7 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
             ctx.ui.notify("/goal edit requires interactive UI", "warning");
             return;
           }
-          const objective = await ctx.ui.editor("Edit goal", goal.objective);
-          if (objective == null) return;
-          const error = ensureObjectiveAllowed(objective);
-          if (error) {
-            ctx.ui.notify(error, "error");
-            return;
-          }
-          accountAssistantEntries(ctx);
-          accountElapsed();
-          const wasActiveTurn = !ctx.isIdle();
-          updateGoal((current) => {
-            current.objective = objective.trim();
-            if (current.status === "complete") current.status = "active";
-            if (
-              current.status === "budget_limited" &&
-              (current.tokenBudget == null || current.tokensUsed < current.tokenBudget)
-            )
-              current.status = "active";
-            if (current.status === "active" && wasActiveTurn) current.activeStartedAt = nowSeconds();
-            current.continuationSuppressed = null;
-            current.progress = [];
-            current.blockedTurnStreak = 0;
-            current.blockedSignature = null;
-          }, ctx);
-          ctx.ui.notify("Goal updated", "info");
-          sendGoalContext("updated");
+          await editGoal(ctx);
           return;
         }
       }
@@ -1110,7 +1140,7 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
       const projected = new Set(goal.progress.filter((item) => !remove.has(item.id)).map((item) => item.id));
       for (const item of params.items) projected.add(item.id.trim());
       if (projected.size > 64) throw new Error("A goal can track at most 64 progress items.");
-      updateGoal((current) => {
+      checkpointGoal(ctx, (current) => {
         current.progress = current.progress.filter((item) => !remove.has(item.id));
         for (const item of params.items) {
           const next: GoalProgressItem = {
@@ -1130,7 +1160,7 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
           current.blockedSignature = null;
         }
         current.continuationSuppressed = null;
-      }, ctx);
+      });
       return {
         content: [{ type: "text", text: goalSummary(goal!) }],
         details: goalDetails(),
@@ -1159,6 +1189,9 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
       if (params.status !== "complete" && params.status !== "blocked")
         throw new Error("update_goal can only mark a goal complete or blocked.");
       if (params.status === "complete") {
+        if (goal.status !== "active" && goal.status !== "budget_limited") {
+          throw new Error(`Cannot complete the goal while its status is ${goal.status}.`);
+        }
         const unfinished = goal.progress.filter((item) => item.status !== "complete");
         if (unfinished.length > 0) {
           throw new Error(
@@ -1167,6 +1200,9 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
         }
       }
       if (params.status === "blocked") {
+        if (goal.status !== "active") {
+          throw new Error(`Cannot mark the goal blocked while its status is ${goal.status}.`);
+        }
         if (!goal.progress.some((item) => item.status === "blocked")) {
           throw new Error(
             "Mark the specific blocked checklist item with update_goal_progress before blocking the goal.",
@@ -1178,14 +1214,13 @@ Status is budget_limited. Start no new substantive work; promptly summarize prog
           throw new Error(`The blocker has persisted for ${effectiveStreak}/3 goal turns.`);
         }
       }
-      accountAssistantEntries(ctx);
-      accountElapsed();
       cancelContinuation();
-      updateGoal((current) => {
+      checkpointGoal(ctx, (current) => {
+        accountElapsed();
         current.status = params.status;
         current.activeStartedAt = null;
         current.continuationSuppressed = null;
-      }, ctx);
+      });
       const completionBudgetReport =
         params.status === "complete" && (goal!.tokenBudget != null || goal!.timeUsedSeconds > 0)
           ? "Goal achieved. Report final token and elapsed-time usage from this tool result to the user."

@@ -5,6 +5,7 @@ import * as path from "node:path";
 import test from "node:test";
 import { loadInputMode, saveInputMode } from "./config.ts";
 import { createInputModeExtension } from "./index.ts";
+import { readSessionLines } from "../shared/session-published.ts";
 
 function temporaryConfig() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pi-input-mode-"));
@@ -156,6 +157,142 @@ test("command validates direct input and exposes non-default mode status", async
     assert.equal(aborts, 1, "interrupt mode is still live");
     app.hooks.get("session_shutdown")?.();
     assert.equal(app.statuses.at(-1), undefined);
+  } finally {
+    fs.rmSync(fixture.directory, { recursive: true, force: true });
+  }
+});
+
+test("argument completions, slash-command bypass, redirect publishing, and teardown clearing", async () => {
+  const fixture = temporaryConfig();
+  try {
+    const app = harness(fixture.file);
+    const sessionManager = {};
+    const cmd = app.commands.get("input-mode");
+    assert.deepEqual(
+      cmd.getArgumentCompletions("")?.map((item: any) => item.value),
+      ["steer", "interrupt", "follow-up"],
+    );
+    assert.deepEqual(
+      cmd.getArgumentCompletions("in")?.map((item: any) => item.value),
+      ["interrupt"],
+    );
+    assert.equal(cmd.getArgumentCompletions("zzz"), null);
+
+    app.hooks.get("session_start")?.({}, { hasUI: true, ui: app.ui, sessionManager });
+    await cmd.handler("interrupt", { hasUI: true, ui: app.ui });
+    const input = app.hooks.get("input")!;
+    let aborts = 0;
+    const ctx = {
+      sessionManager,
+      signal: new AbortController().signal,
+      abort() {
+        aborts += 1;
+      },
+    };
+
+    // Slash commands (e.g. RPC /compact) are never intercepted in interrupt or follow-up mode.
+    assert.deepEqual(
+      input({ type: "input", text: "/compact", source: "interactive", streamingBehavior: "steer" }, ctx),
+      { action: "continue" },
+    );
+    assert.deepEqual(
+      input({ type: "input", text: "   /quit", source: "interactive", streamingBehavior: "steer" }, ctx),
+      { action: "continue" },
+    );
+    assert.equal(aborts, 0);
+    assert.deepEqual(readSessionLines("input-mode:interrupt-redirect", sessionManager), []);
+
+    await cmd.handler("follow-up", { hasUI: true, ui: app.ui });
+    assert.deepEqual(
+      input({ type: "input", text: "/compact", source: "interactive", streamingBehavior: "steer" }, ctx),
+      { action: "continue" },
+    );
+    assert.equal(app.sent.length, 0);
+
+    // Queued interrupt publishes redirect marker and is discarded on switch/fork/tree.
+    await cmd.handler("interrupt", { hasUI: true, ui: app.ui });
+    for (const lifecycleEvent of ["session_before_switch", "session_before_fork", "session_tree"] as const) {
+      assert.deepEqual(
+        input({ type: "input", text: `msg-${lifecycleEvent}`, source: "interactive", streamingBehavior: "steer" }, ctx),
+        { action: "handled" },
+      );
+      assert.deepEqual(readSessionLines("input-mode:interrupt-redirect", sessionManager), ["pending"]);
+      app.hooks.get(lifecycleEvent)?.({}, ctx);
+      assert.deepEqual(readSessionLines("input-mode:interrupt-redirect", sessionManager), []);
+      app.hooks.get("agent_settled")?.({}, ctx);
+      assert.equal(app.sent.length, 0, `${lifecycleEvent} must discard pending interrupts`);
+    }
+
+    app.hooks.get("session_shutdown")?.();
+    assert.deepEqual(readSessionLines("input-mode:interrupt-redirect", sessionManager), []);
+  } finally {
+    fs.rmSync(fixture.directory, { recursive: true, force: true });
+  }
+});
+
+test("property: FIFO interrupt merging, slash-command bypass, and teardown discard", async () => {
+  const fixture = temporaryConfig();
+  try {
+    const app = harness(fixture.file);
+    const sessionManager = {};
+    app.hooks.get("session_start")?.({}, { hasUI: true, ui: app.ui, sessionManager });
+    await app.commands.get("input-mode").handler("interrupt", { hasUI: true, ui: app.ui });
+    const input = app.hooks.get("input")!;
+    const ctx = {
+      sessionManager,
+      signal: new AbortController().signal,
+      abort() {},
+    };
+
+    let seed = 0x51a7c3d1;
+    const nextInt = (max: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % max;
+    };
+
+    let expectedPending: string[] = [];
+    for (let step = 0; step < 50; step++) {
+      const action = nextInt(6);
+      if (action < 3) {
+        const text = `turn-${step}`;
+        const res = input({ type: "input", text, source: "interactive", streamingBehavior: "steer" }, ctx);
+        assert.deepEqual(res, { action: "handled" });
+        expectedPending.push(text);
+      } else if (action === 3) {
+        const res = input(
+          { type: "input", text: ` /cmd-${step}`, source: "interactive", streamingBehavior: "steer" },
+          ctx,
+        );
+        assert.deepEqual(res, { action: "continue" });
+      } else if (action === 4) {
+        const beforeSent = app.sent.length;
+        app.hooks.get("agent_settled")?.({}, ctx);
+        if (expectedPending.length === 0) {
+          assert.equal(app.sent.length, beforeSent);
+        } else {
+          assert.equal(app.sent.length, beforeSent + 1);
+          const payload = app.sent.at(-1)!.content;
+          if (expectedPending.length === 1) {
+            assert.equal(payload, expectedPending[0]);
+          } else {
+            const texts = (payload as Array<{ text: string }>)
+              .map((part) => part.text)
+              .filter((t) => t !== "\n\n---\n\n");
+            assert.deepEqual(texts, expectedPending);
+          }
+          expectedPending = [];
+        }
+      } else {
+        const ev = (["session_before_switch", "session_before_fork", "session_tree"] as const)[nextInt(3)]!;
+        app.hooks.get(ev)?.({}, ctx);
+        expectedPending = [];
+      }
+      assert.deepEqual(
+        readSessionLines("input-mode:interrupt-redirect", sessionManager),
+        expectedPending.length > 0 ? ["pending"] : [],
+      );
+    }
+    app.hooks.get("session_shutdown")?.();
   } finally {
     fs.rmSync(fixture.directory, { recursive: true, force: true });
   }

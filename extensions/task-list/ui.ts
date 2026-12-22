@@ -16,6 +16,11 @@ import {
 import { taskCounts } from "./state.ts";
 import type { TaskItem, TaskListState, TaskPriority, TaskStatus } from "./types.ts";
 
+export interface TaskDashboardViewState {
+  selectedId?: string;
+  showFinished: boolean;
+}
+
 export type TaskDashboardAction =
   | { kind: "close" }
   | { kind: "add" }
@@ -25,8 +30,11 @@ export type TaskDashboardAction =
   | { kind: "priority"; id: string; priority: TaskPriority }
   | { kind: "clear" };
 
-interface TaskDashboardOptions {
+export interface TaskDashboardOptions {
   getState(): TaskListState;
+  viewState?: TaskDashboardViewState;
+  onStatus?(id: string, status: TaskStatus): void;
+  onPriority?(id: string, priority: TaskPriority): void;
 }
 
 function configuredKeys(
@@ -108,6 +116,13 @@ export class TaskDashboard implements Component {
     this.keybindings = keybindings;
     this.options = options;
     this.done = done;
+    this.showFinished = options.viewState?.showFinished ?? true;
+    if (options.viewState?.selectedId) {
+      const visible = this.visibleTasks();
+      const index = visible.findIndex((task) => task.id === options.viewState!.selectedId);
+      if (index >= 0) this.selected = index;
+    }
+    this.syncViewState();
   }
 
   private visibleTasks(): TaskItem[] {
@@ -117,8 +132,15 @@ export class TaskDashboard implements Component {
       : tasks.filter((task) => task.status !== "completed" && task.status !== "cancelled");
   }
 
+  private syncViewState(): void {
+    if (!this.options.viewState) return;
+    this.options.viewState.showFinished = this.showFinished;
+    this.options.viewState.selectedId = this.selectedTask()?.id;
+  }
+
   private close(action: TaskDashboardAction): void {
     if (this.closed) return;
+    this.syncViewState();
     this.closed = true;
     this.done(action);
   }
@@ -127,6 +149,16 @@ export class TaskDashboard implements Component {
     const visible = this.visibleTasks();
     this.selected = Math.min(this.selected, Math.max(0, visible.length - 1));
     return visible[this.selected];
+  }
+
+  private applyInlineMutation(taskId: string, mutate: () => void): void {
+    const previousIndex = this.selected;
+    mutate();
+    const after = this.visibleTasks();
+    const keptIndex = after.findIndex((item) => item.id === taskId);
+    this.selected = keptIndex >= 0 ? keptIndex : Math.min(previousIndex, Math.max(0, after.length - 1));
+    this.syncViewState();
+    this.tui.requestRender();
   }
 
   handleInput(data: string): void {
@@ -138,17 +170,23 @@ export class TaskDashboard implements Component {
     }
     if (this.keybindings.matches(data, "tui.select.up") || data === "k") {
       if (visible.length > 0) this.selected = (this.selected - 1 + visible.length) % visible.length;
+      this.syncViewState();
       this.tui.requestRender();
       return;
     }
     if (this.keybindings.matches(data, "tui.select.down") || data === "j") {
       if (visible.length > 0) this.selected = (this.selected + 1) % visible.length;
+      this.syncViewState();
       this.tui.requestRender();
       return;
     }
     if (data === "h") {
+      const currentId = this.selectedTask()?.id;
       this.showFinished = !this.showFinished;
-      this.selected = 0;
+      const nextVisible = this.visibleTasks();
+      const preserved = currentId ? nextVisible.findIndex((item) => item.id === currentId) : -1;
+      this.selected = preserved >= 0 ? preserved : 0;
+      this.syncViewState();
       this.tui.requestRender();
       return;
     }
@@ -164,12 +202,23 @@ export class TaskDashboard implements Component {
     if (!task) return;
     if (data === "e") this.close({ kind: "edit", id: task.id });
     else if (data === "d") this.close({ kind: "delete", id: task.id });
-    else if (data === " ") this.close({ kind: "status", id: task.id, status: nextWorkingStatus(task.status) });
-    else if (data === "b")
-      this.close({ kind: "status", id: task.id, status: task.status === "blocked" ? "pending" : "blocked" });
-    else if (data === "c")
-      this.close({ kind: "status", id: task.id, status: task.status === "cancelled" ? "pending" : "cancelled" });
-    else if (data === "p") this.close({ kind: "priority", id: task.id, priority: nextPriority(task.priority) });
+    else if (data === " ") {
+      const nextStatus = nextWorkingStatus(task.status);
+      if (this.options.onStatus) this.applyInlineMutation(task.id, () => this.options.onStatus!(task.id, nextStatus));
+      else this.close({ kind: "status", id: task.id, status: nextStatus });
+    } else if (data === "b") {
+      const nextStatus = task.status === "blocked" ? "pending" : "blocked";
+      if (this.options.onStatus) this.applyInlineMutation(task.id, () => this.options.onStatus!(task.id, nextStatus));
+      else this.close({ kind: "status", id: task.id, status: nextStatus });
+    } else if (data === "c") {
+      const nextStatus = task.status === "cancelled" ? "pending" : "cancelled";
+      if (this.options.onStatus) this.applyInlineMutation(task.id, () => this.options.onStatus!(task.id, nextStatus));
+      else this.close({ kind: "status", id: task.id, status: nextStatus });
+    } else if (data === "p") {
+      const next = nextPriority(task.priority);
+      if (this.options.onPriority) this.applyInlineMutation(task.id, () => this.options.onPriority!(task.id, next));
+      else this.close({ kind: "priority", id: task.id, priority: next });
+    }
   }
 
   render(width: number): string[] {

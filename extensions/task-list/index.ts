@@ -23,7 +23,7 @@ import {
 } from "./state.ts";
 import type { TaskItem, TaskListDetails, TaskListInput, TaskListSnapshot, TaskListState, TaskStatus } from "./types.ts";
 import { TASK_PRIORITIES, TASK_STATUSES } from "./types.ts";
-import { openTaskDashboard, taskGlyph } from "./ui.ts";
+import { openTaskDashboard, taskGlyph, type TaskDashboardViewState } from "./ui.ts";
 
 const ACTIVITY_SOURCE = "task-list";
 const FINISHED_LINGER_MS = 4_000;
@@ -235,8 +235,28 @@ export default function taskListExtension(pi: ExtensionAPI) {
       ctx.ui.notify(taskListText(state), "info");
       return;
     }
+    const viewState: TaskDashboardViewState = { showFinished: true };
+    const setTaskStatus = (id: string, status: TaskStatus) => {
+      mutateState(
+        ctx,
+        (tasks) => tasks.map((item) => (item.id === id ? { ...item, status } : item)),
+        "Task status changed by user.",
+      );
+    };
+    const setTaskPriority = (id: string, priority: TaskItem["priority"]) => {
+      mutateState(
+        ctx,
+        (tasks) => tasks.map((item) => (item.id === id ? { ...item, priority } : item)),
+        "Task priority changed by user.",
+      );
+    };
     while (true) {
-      const action = await openTaskDashboard(ctx, { getState: () => state });
+      const action = await openTaskDashboard(ctx, {
+        getState: () => state,
+        viewState,
+        onStatus: setTaskStatus,
+        onPriority: setTaskPriority,
+      });
       if (action.kind === "close") return;
       if (action.kind === "clear") {
         if (!state.tasks.length) continue;
@@ -244,7 +264,10 @@ export default function taskListExtension(pi: ExtensionAPI) {
           "Clear task list?",
           "This removes every current task from this session branch.",
         );
-        if (confirmed) mutateState(ctx, () => [], "Task list cleared by user.");
+        if (confirmed) {
+          mutateState(ctx, () => [], "Task list cleared by user.");
+          viewState.selectedId = undefined;
+        }
         continue;
       }
       if (action.kind === "add") {
@@ -274,6 +297,7 @@ export default function taskListExtension(pi: ExtensionAPI) {
           ],
           "Task added by user.",
         );
+        viewState.selectedId = id;
         continue;
       }
       const task = state.tasks.find((item) => item.id === action.id);
@@ -292,22 +316,24 @@ export default function taskListExtension(pi: ExtensionAPI) {
           (tasks) => tasks.map((item) => (item.id === task.id ? { ...item, content: cleaned } : item)),
           "Task edited by user.",
         );
+        viewState.selectedId = task.id;
       } else if (action.kind === "delete") {
         const confirmed = await ctx.ui.confirm("Delete task?", task.content);
-        if (confirmed)
+        if (confirmed) {
+          const visibleBefore = viewState.showFinished
+            ? state.tasks
+            : state.tasks.filter((item) => !terminal(item.status));
+          const indexBefore = visibleBefore.findIndex((item) => item.id === task.id);
           mutateState(ctx, (tasks) => tasks.filter((item) => item.id !== task.id), "Task deleted by user.");
+          const visibleAfter = viewState.showFinished
+            ? state.tasks
+            : state.tasks.filter((item) => !terminal(item.status));
+          viewState.selectedId = visibleAfter[Math.min(indexBefore, Math.max(0, visibleAfter.length - 1))]?.id;
+        }
       } else if (action.kind === "status") {
-        mutateState(
-          ctx,
-          (tasks) => tasks.map((item) => (item.id === task.id ? { ...item, status: action.status } : item)),
-          "Task status changed by user.",
-        );
+        setTaskStatus(task.id, action.status);
       } else if (action.kind === "priority") {
-        mutateState(
-          ctx,
-          (tasks) => tasks.map((item) => (item.id === task.id ? { ...item, priority: action.priority } : item)),
-          "Task priority changed by user.",
-        );
+        setTaskPriority(task.id, action.priority);
       }
     }
   }
@@ -354,6 +380,7 @@ Send the first list as its own tool call in the same response as the first real 
       "Use task_list only when the user asks for a plan or checklist, the request has several separate deliverables, or long multi-phase work benefits from visible progress. Work on a single objective directly, even when it takes many reads, edits, and test runs.",
     ],
     exposure: "model-only",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     parameters: TaskListParams,
     async execute(_toolCallId, params: TaskListInput, _signal, _onUpdate, ctx) {
       if (params.tasks !== undefined) {
