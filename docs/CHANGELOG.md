@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.13.1] - 2026-12-22
+
+- Dependencies: update `sharp` to `^0.35.6`, `node-html-parser` to `^9.0.22`, and development/peer targets to Pi 1.11.0 (`@earendil-works/pi-*` `^1.11.0`), `typebox` `^1.4.12`, `typescript` `^7.1.2`, and `@types/node` `^26.6.12`.
+- Image IO: try the exact written file path first (preserving leading `@` and Unicode spaces) before macOS/normalized fallbacks, matching Pi 1.11.0's `read` path rules.
+
 ## [0.13.0] - 2026-12-22
 
 - Paseo compatibility tool rename: renamed Background Terminals tools to `bg_start_terminal`, `bg_read_terminal`, `bg_write_terminal`, `bg_list_terminals`, and `bg_stop_terminal`, and Subagents tools to `spawn_subagent`, `wait_subagent`, `check_subagent`, `close_subagent`, `list_subagents`, `list_subagent_profiles`, `send_subagent_message`, `apply_subagent_changes`, and `reply_subagent_question` (keeping `task` and child bridge tools unchanged) so zero tools collide with Paseo's 45 native tools.
