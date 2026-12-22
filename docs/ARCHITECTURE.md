@@ -16,10 +16,12 @@ docs/                            package-level documentation
 scripts/                         test runner and package validation
 ```
 
-Entrypoints register tools, commands, events, renderers, and UI. Code moves to `extensions/shared` only when several extensions use the same contract. Two shared pieces tie the async extensions together:
+Entrypoints register tools, commands, events, renderers, and UI. Code moves to `extensions/shared` only when several extensions use the same contract (single-extension helpers such as `extensions/subagents/src/child-session.ts` and `context-utilization.ts` live inside their owning extension). Shared contracts tie the suite together:
 
 - the **Active work** dock merges live rows from Task List, Background Terminals, and Subagents into one bounded widget;
-- settlement delivery gives each Pi session one private queue for terminal and subagent results, delivered before the parent's run settles so the run continues with them, or at the idle edge when nothing is running.
+- settlement delivery gives each Pi session one private queue for terminal and subagent results, delivered before the parent's run settles so the run continues with them, at the idle edge when nothing is running, or recorded without launching a turn when a run was aborted;
+- `image-io.ts` shares lazy `sharp` loading, Pi-compatible bounded file reads, and EXIF-aware progressive image fitting between Media Understanding and WebP Images;
+- `context_with_system` enforces Smart Compaction's request byte ceiling strictly after `webp-images` and `task-list` finish their `context` hooks.
 
 The background-terminal and subagent skills ship beside their extensions, so a new machine gets the lifecycle guidance together with the tools.
 

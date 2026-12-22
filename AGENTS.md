@@ -21,6 +21,7 @@ This public repository packages the user's Pi extensions as one suite, published
 - Put third-party runtime modules in root `dependencies`. Pi-owned packages and `typebox` remain optional peer dependencies and pinned development dependencies.
 - When dependencies change, refresh both `bun.lock` (CI) and `package-lock.json` (Pi's npm-based Git installs) with `npm install --package-lock-only --ignore-scripts`.
 - Keep shared runtime helpers in `extensions/shared`; do not duplicate them across extensions, and delete shared modules nothing imports.
+- Keep tool names disjoint from Paseo's native tool catalog (`bg_*` for Background Terminals, `*subagent*` for Subagents); `extensions/shared/pi-contract.test.ts` guards against regressions.
 - Keep `extensions/goal` and `extensions/task-list` independent: Goals are explicitly created long-running objectives; Task List tracks multi-deliverable work and may coexist with a goal. Both use branch-local Pi session entries.
 - Classify new session-only planning tools explicitly in Subagents capability filtering (`extensions/subagents/src/backends/pi.ts`) so restrictive child profiles can use them without receiving unrelated write or execution authority.
 - Runtime state must use Pi's `getAgentDir()` or project `CONFIG_DIR_NAME`. Never hardcode a user home, checkout path, operating-system-specific package path, or active extension directory.

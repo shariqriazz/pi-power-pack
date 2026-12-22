@@ -46,7 +46,7 @@ Every extension can be turned off on its own with `pi config`. The defaults belo
 
 The package also ships the `ember-warm-dark` theme and the `background-terminals`, `fusion`, and `subagents` skills. Pi loads the skills from the installed package; copying them into `<agent-dir>/skills` would leave stale duplicates after removal.
 
-The suite is developed and tested against Pi 1.0 on Linux and macOS. See [docs/EXTENSIONS.md](docs/EXTENSIONS.md) for commands, tools, configuration, and external dependencies.
+The suite is developed and tested against Pi 1.8.0 on Linux and macOS. Tool names are scoped (`bg_*` for background terminals, `*subagent*` for subagents) so they never collide with Paseo's host tools. See [docs/EXTENSIONS.md](docs/EXTENSIONS.md) for commands, tools, configuration, and external dependencies.
 
 ## Turn extensions on or off
 
