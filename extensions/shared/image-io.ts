@@ -44,32 +44,40 @@ function fileExists(filePath: string): boolean {
   }
 }
 
+function expandHomeOrFileUrl(input: string): string {
+  if (input === "~") return os.homedir();
+  if (input.startsWith("~/") || (process.platform === "win32" && input.startsWith("~\\"))) {
+    return path.join(os.homedir(), input.slice(2));
+  }
+  if (/^file:\/\//.test(input)) {
+    try {
+      return fileURLToPath(input);
+    } catch {
+      return input;
+    }
+  }
+  return input;
+}
+
 function normalizePathInput(input: string): string {
   let normalized = input.replace(UNICODE_SPACES, " ");
   if (normalized.startsWith("@")) normalized = normalized.slice(1);
-  if (normalized === "~") return os.homedir();
-  if (normalized.startsWith("~/") || (process.platform === "win32" && normalized.startsWith("~\\"))) {
-    return path.join(os.homedir(), normalized.slice(2));
-  }
-  if (/^file:\/\//.test(normalized)) {
-    try {
-      return fileURLToPath(normalized);
-    } catch {
-      return normalized;
-    }
-  }
-  return normalized;
+  return expandHomeOrFileUrl(normalized);
 }
 
 /**
- * Resolve a user or tool file path relative to `cwd` using Pi's read-path rules:
- * Unicode space normalization, leading `@` strip, `~` expansion, and macOS
- * screenshot filename fallbacks (narrow no-break space before AM/PM, NFD, curly apostrophe).
+ * Resolve a user or tool file path relative to `cwd` using Pi 1.11.0's read-path rules:
+ * exact written spelling first (preserving leading `@` and Unicode spaces), then
+ * macOS screenshot variants and normalized-space / `@`-stripped fallbacks.
  */
 export function resolveReadPath(filePath: string, cwd: string): string {
+  const exactInput = expandHomeOrFileUrl(filePath);
+  const exactResolved = path.isAbsolute(exactInput) ? path.resolve(exactInput) : path.resolve(cwd, exactInput);
+  if (fileExists(exactResolved)) return exactResolved;
+
   const normalized = normalizePathInput(filePath);
   const resolved = path.isAbsolute(normalized) ? path.resolve(normalized) : path.resolve(cwd, normalized);
-  if (fileExists(resolved)) return resolved;
+  if (resolved !== exactResolved && fileExists(resolved)) return resolved;
 
   const amPmVariant = resolved.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`);
   if (amPmVariant !== resolved && fileExists(amPmVariant)) return amPmVariant;
