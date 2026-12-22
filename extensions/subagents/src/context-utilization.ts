@@ -22,7 +22,7 @@ export function contextPercent(usage: ContextUtilization) {
   return Math.round(Math.min(100, Math.max(0, (tokens / capacity) * 100)));
 }
 
-export function formatCompactTokens(count: number) {
+function formatCompactTokens(count: number) {
   if (count < 1000) return Math.round(count).toString();
   if (count < 10000) return `${(count / 1000).toFixed(1)}k`;
   if (count < 1000000) return `${Math.round(count / 1000)}k`;

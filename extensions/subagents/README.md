@@ -8,16 +8,16 @@ Only the main Pi session starts subagents. Children can list and message existin
 
 ## Parent tools
 
-- `spawn_agent`: start one background child, optionally with a profile, persona, capability, context fork, model override, or isolated worktree. `resume_from` continues a finished child.
+- `spawn_subagent`: start one background child, optionally with a profile, persona, capability, context fork, model override, or isolated worktree. `resume_from` continues a finished child.
 - `task`: start a batch of up to `maxConcurrent` children. Capacity is reserved for the whole batch, or none of it starts.
-- `send_message`: steer a running child or start the next turn of an idle one.
-- `wait_agent`: collect results that are already available; running children are listed as pending. It never blocks.
-- `check_agent`: show one child's status and latest output.
-- `list_agents`: list live and archived resumable children.
-- `list_agent_profiles`: list profiles, personas, defaults, and the concurrency limit.
-- `close_agent`: stop running children and keep their transcripts.
-- `reply_question`: answer a child's blocking `ask_parent` question.
-- `apply_agent_changes`: inspect, patch, cherry-pick, merge, or discard an isolated child's worktree.
+- `send_subagent_message`: steer a running child or start the next turn of an idle one.
+- `wait_subagent`: collect results that are already available; running children are listed as pending. It never blocks.
+- `check_subagent`: show one child's status and latest output.
+- `list_subagents`: list live and archived resumable children.
+- `list_subagent_profiles`: list profiles, personas, defaults, and the concurrency limit.
+- `close_subagent`: stop running children and keep their transcripts.
+- `reply_subagent_question`: answer a child's blocking `ask_parent` question.
+- `apply_subagent_changes`: inspect, patch, cherry-pick, merge, or discard an isolated child's worktree.
 
 All parent tools use `model-only` exposure, so codemode scripts cannot call them.
 
@@ -27,7 +27,7 @@ Children receive `message_parent`, `ask_parent`, `list_peers`, and `message_peer
 
 ## Result delivery
 
-A child's result is delivered to the parent as a custom message. If the parent is idle, the message starts a new parent turn. If the parent is busy, results wait in a private queue and are delivered together just before the parent's run would settle, continuing that run. They never appear as user-authored or follow-up input. A result that `wait_agent` already returned is withdrawn from the queue, so it does not arrive a second time. Background Terminals uses the same queue.
+A child's result is delivered to the parent as a custom message. If the parent is idle, the message starts a new parent turn. If the parent is busy, results wait in a private queue and are delivered together just before the parent's run would settle, continuing that run. They never appear as user-authored or follow-up input. A result that `wait_subagent` already returned is withdrawn from the queue, so it does not arrive a second time. Background Terminals uses the same queue.
 
 ## Profiles and capabilities
 
@@ -48,13 +48,13 @@ Restrictive modes fail closed: an extension tool is unavailable until it is clas
 
 ## Runtimes and review options
 
-Children run in-process by default: fast to start and light on memory. In-process children load the same packages and extensions as the parent but not Pi's built-in extensions (`codemode`, MCP, and tool search), because Pi does not export them to extensions. Each tool call inside an in-process child times out after three minutes.
+Children run in-process by default: fast to start and light on memory. In-process children load the same packages, extensions, and Pi's built-in extensions (`codemode`, MCP, and tool search) when `extensions` is enabled (with `codemode` model-catalog helpers disabled in `read-only` mode). Each tool call inside an in-process child times out after three minutes.
 
 Each run's token usage is recorded in the parent's session through `pi.appendUsage()` (Pi 1.8.0 or newer), so the footer's cost and the session stats count their children.
 
-A profile with `"runtime": "process"` runs each child as its own `pi --mode rpc` process instead. The child gets the full Pi setup, including the built-in extensions, and a crash or memory blowup stays in the child. The cost is a second or two of startup and a separate process per child. A child-only extension loaded with `-e` enforces the capability inside the process and carries `message_parent`, `ask_parent`, `list_peers`, and `message_peer` over Pi's RPC dialog protocol. Closing the parent closes the child's input, and the child shuts down.
+A profile with `"runtime": "process"` runs each child as its own `pi --mode rpc` process instead. The child gets the full CLI setup and process isolation so a crash or memory blowup stays in the child. The cost is a second or two of startup and a separate process per child. A child-only extension loaded with `-e` enforces the capability inside the process (excluding `codemode` in `read-only` mode) and carries `message_parent`, `ask_parent`, `list_peers`, and `message_peer` over Pi's RPC dialog protocol with a per-spawn nonce. Closing the parent closes the child's input, and the child shuts down.
 
-`codemode` and `tool_search` are allowed in every capability mode; each tool a codemode script calls passes the same check, so a script cannot widen a child's capability.
+`codemode` (except process-runtime `read-only`) and `tool_search` are allowed in restrictive capability modes; each tool a codemode script calls passes the same check, so a script cannot widen a child's capability.
 
 Profiles can also shape what the child starts with. None of these settings reach the model:
 
@@ -102,11 +102,11 @@ Fusion is off by default. Open `/fusion` in Pi to see the pairing or choose mode
 
 ### Handoffs
 
-A plain `spawn_agent` with `agent_type: "sidekick"` reuses the current session's implementer for the workspace. A follow-up steers it while running, continues it when idle, or reopens its saved session. If that file is missing, automatic handoff starts a replacement unless another process owns the running child. An explicit `resume_from` still requires the requested session. Use `workstream` to name a separate thread. Changes to model or policy start a fresh thread after existing work finishes. If the lead and sidekick have the same model and effort, the default request returns to the lead for direct execution only when the workstream has no active writer. A named thread or background request can still use an independent context.
+A plain `spawn_subagent` with `agent_type: "sidekick"` reuses the current session's implementer for the workspace. A follow-up steers it while running, continues it when idle, or reopens its saved session. If that file is missing, automatic handoff starts a replacement unless another process owns the running child. An explicit `resume_from` still requires the requested session. Use `workstream` to name a separate thread. Changes to model or policy start a fresh thread after existing work finishes. If the lead and sidekick have the same model and effort, the default request returns to the lead for direct execution only when the workstream has no active writer. A named thread or background request can still use an independent context.
 
 The tool returns immediately. For dependent work, Pi keeps the run open at settlement until the child finishes or asks a question. Input, cancellation, session changes or the 30-minute wait ceiling can release the wait without implying the child finished. Use `background: true` for independent work. Batches, worktrees, explicit resumes and calls with model, policy or context overrides use normal background dispatch and explicit IDs.
 
-Sidekicks implement and run narrow checks together. They ask the lead about changed assumptions. Sidekicks and workers also pause between turns after a repeated failing shell command, three identical read-only turns, or `fusionReviewTurns` tool-using turns (default 40, configurable from 1 to 1000). The first successful `edit` or `write` in a handoff clears baseline failures so the sidekick gets one retry after the initial fix. Further edits do not reset the retry count. The lead answers through `reply_question`. New user input gives the lead context about active writers. A request to redirect work is not a rollback of completed edits.
+Sidekicks implement and run narrow checks together. They ask the lead about changed assumptions. Sidekicks and workers also pause between turns after a repeated failing shell command, three identical read-only turns, or `fusionReviewTurns` tool-using turns (default 40, configurable from 1 to 1000). The first successful `edit` or `write` in a handoff clears baseline failures so the sidekick gets one retry after the initial fix. Further edits do not reset the retry count. The lead answers through `reply_subagent_question`. New user input gives the lead context about active writers. A request to redirect work is not a rollback of completed edits.
 
 A normal child stop does not prove success. The dashboard and result card distinguish a reported pass, failure, blocker or change ready for review using the first `RESULT:` line. The lead still checks the evidence.
 
@@ -133,7 +133,7 @@ Each tier maps to a model and thinking level for children; the lead keeps the mo
 }
 ```
 
-Any profile can set `"tier"`, with or without Fusion mode. A profile's own `model` and `thinking` win over its tier, and a call's overrides win over both. Profiles you define with the same names are merged over the Fusion defaults, so you can change one field without restating the rest. `list_agent_profiles` and `/subagents profiles` show the mode, the tiers, and each profile's tier. A child started from a Fusion profile can still be resumed after the mode is turned off.
+Any profile can set `"tier"`, with or without Fusion mode. A profile's own `model` and `thinking` win over its tier, and a call's overrides win over both. Profiles you define with the same names are merged over the Fusion defaults, so you can change one field without restating the rest. `list_subagent_profiles` and `/subagents profiles` show the mode, the tiers, and each profile's tier. A child started from a Fusion profile can still be resumed after the mode is turned off.
 
 Only the lead sees the Fusion guideline and the `fusion` skill; children keep the default rules and cannot start agents.
 
@@ -151,7 +151,7 @@ Non-secret metadata is stored in the parent session and in `<agent-dir>/subagent
 
 Children share the workspace by default. `isolation: "worktree"` needs a clean source checkout. It creates a branch and a persistent git worktree from `HEAD` under `<agent-dir>/subagent-worktrees/`. A dirty source is rejected rather than giving the child stale code.
 
-`apply_agent_changes` supports `inspect`, checked `patch` application, commit-preserving `cherry-pick`, `merge`, and `discard`. Cherry-pick and merge are tried in a temporary worktree first, so a conflict leaves the source checkout unchanged. `discard` asks for confirmation in interactive mode. A failed spawn removes the worktree it created.
+`apply_subagent_changes` supports `inspect`, checked `patch` application, commit-preserving `cherry-pick`, `merge`, and `discard`. Cherry-pick and merge are tried in a temporary worktree first, so a conflict leaves the source checkout unchanged. `discard` asks for confirmation in interactive mode. A failed spawn removes the worktree it created.
 
 ## UI
 

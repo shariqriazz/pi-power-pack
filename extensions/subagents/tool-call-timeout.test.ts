@@ -109,8 +109,8 @@ test("successful and terminating tool results pass through unchanged", async () 
 
 test("the timeout is fresh for each tool call, not shared across calls", async () => {
   const execute = () =>
-    runWithToolCallTimeout("slow_fixture", 100, undefined, async () => {
-      await new Promise((resolve) => setTimeout(resolve, 60));
+    runWithToolCallTimeout("slow_fixture", 25, undefined, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
       return "done";
     });
 

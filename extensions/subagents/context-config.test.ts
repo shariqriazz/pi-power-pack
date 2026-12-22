@@ -10,6 +10,7 @@ import {
   loadSubagentConfig,
   resolveProfile,
   saveConfigDocument,
+  subagentConfigPath,
   type SubagentConfig,
 } from "./src/config.ts";
 import { SUBAGENT_SPAWN_PROMPT_GUIDELINES, WORKTREE_ISOLATION_DESCRIPTION } from "./src/prompt.ts";
@@ -41,6 +42,29 @@ const assistant = (text: string) => ({
   stopReason: "toolUse" as const,
   timestamp: 2,
 });
+
+function withAgentDir(run: (cwd: string) => void) {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-subagent-config-test-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-subagent-agent-dir-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    run(cwd);
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+}
+
+function makeRng(seed: number) {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 0x100000000;
+  };
+}
 
 test("persistent ids preserve the legacy sa-N shape without collisions", () => {
   const first = allocateSubagentId();
@@ -91,8 +115,15 @@ test("fork_turns accepts none, all, and positive counts", () => {
   assert.throws(() => parseForkTurns("0"), /fork_turns/);
 });
 
-test("context forks keep selected conversation but remove tool protocol and thinking", () => {
-  const messages = [user("one"), assistant("answer one"), user("two"), assistant("answer two")];
+test("context forks keep selected conversation but remove tool protocol, empty text, thinking, and leading non-user turns", () => {
+  const messages = [
+    assistant("leading orphan"),
+    user("one"),
+    assistant("   "),
+    assistant("answer one"),
+    user("two"),
+    assistant("answer two"),
+  ];
   const forked = forkConversation(messages, 1);
   assert.deepEqual(
     forked.map((message) => message.role),
@@ -104,11 +135,14 @@ test("context forks keep selected conversation but remove tool protocol and thin
   assert.ok(final?.role === "assistant");
   assert.deepEqual(final.content, [{ type: "text", text: "answer two" }]);
   assert.equal(final.stopReason, "stop");
+
+  const all = forkConversation(messages, "all");
+  assert.equal(all[0]?.role, "user");
+  assert.equal(all.length, 4);
 });
 
 test("configuration editor validates and saves trusted project documents", () => {
-  const cwd = mkdtempSync(join(tmpdir(), "pi-subagent-config-test-"));
-  try {
+  withAgentDir((cwd) => {
     const text = JSON.stringify({ maxConcurrent: 7, profiles: { reviewer: { capability: "execute" } }, personas: {} });
     saveConfigDocument("project", cwd, text);
     assert.equal(JSON.parse(loadConfigDocument("project", cwd)).maxConcurrent, 7);
@@ -117,17 +151,15 @@ test("configuration editor validates and saves trusted project documents", () =>
       () => saveConfigDocument("project", cwd, '{"profiles":{"bad":{"capability":"root"}}}'),
       /capability must be one of/,
     );
-  } finally {
-    rmSync(cwd, { recursive: true, force: true });
-  }
+    assert.throws(
+      () => saveConfigDocument("project", cwd, '{"profiles":{"toString":{"capability":"read-only"}}}'),
+      /Invalid profile name/,
+    );
+  });
 });
 
 test("partial profile overrides keep the built-in capability and instructions", () => {
-  const cwd = mkdtempSync(join(tmpdir(), "pi-subagent-config-test-"));
-  const agentDir = mkdtempSync(join(tmpdir(), "pi-subagent-agent-dir-"));
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  try {
+  withAgentDir((cwd) => {
     saveConfigDocument("global", cwd, JSON.stringify({ profiles: { explore: { model: "global/model" } } }));
     saveConfigDocument("project", cwd, JSON.stringify({ profiles: { explore: { description: "Project explorer" } } }));
     const explore = loadSubagentConfig(cwd, true).profiles.explore;
@@ -135,12 +167,7 @@ test("partial profile overrides keep the built-in capability and instructions", 
     assert.equal(explore?.model, "global/model");
     assert.equal(explore?.description, "Project explorer");
     assert.match(explore?.instructions ?? "", /Do not modify files/);
-  } finally {
-    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previous;
-    rmSync(cwd, { recursive: true, force: true });
-    rmSync(agentDir, { recursive: true, force: true });
-  }
+  });
 });
 
 test("restrictive capabilities fail closed for extension execution tools", () => {
@@ -151,8 +178,11 @@ test("restrictive capabilities fail closed for extension execution tools", () =>
     "bash",
     "web_fetch",
     "task_list",
-    "start_terminal",
-    "write_terminal",
+    "bg_start_terminal",
+    "bg_write_terminal",
+    "bg_read_terminal",
+    "bg_list_terminals",
+    "bg_stop_terminal",
     "unclassified_extension_tool",
     "unknown_project_tool",
     "message_parent",
@@ -161,6 +191,8 @@ test("restrictive capabilities fail closed for extension execution tools", () =>
     "read",
     "web_fetch",
     "task_list",
+    "bg_read_terminal",
+    "bg_list_terminals",
     "message_parent",
   ]);
   assert.deepEqual(filterToolsForCapability(inventory, "read-write"), [
@@ -169,6 +201,8 @@ test("restrictive capabilities fail closed for extension execution tools", () =>
     "edit",
     "web_fetch",
     "task_list",
+    "bg_read_terminal",
+    "bg_list_terminals",
     "message_parent",
   ]);
   assert.deepEqual(filterToolsForCapability(inventory, "execute"), [
@@ -176,14 +210,17 @@ test("restrictive capabilities fail closed for extension execution tools", () =>
     "bash",
     "web_fetch",
     "task_list",
-    "start_terminal",
-    "write_terminal",
+    "bg_start_terminal",
+    "bg_write_terminal",
+    "bg_read_terminal",
+    "bg_list_terminals",
+    "bg_stop_terminal",
     "message_parent",
   ]);
   assert.deepEqual(filterToolsForCapability(inventory, "all"), inventory);
 });
 
-test("profile resolution applies explicit overrides before profile and persona defaults", () => {
+test("profile resolution applies explicit overrides before profile and persona defaults and rejects prototype keys", () => {
   const config: SubagentConfig = {
     maxConcurrent: 4,
     fusion: false,
@@ -191,6 +228,8 @@ test("profile resolution applies explicit overrides before profile and persona d
     profiles: { reviewer: { capability: "read-only", model: "profile-model", instructions: "Review." } },
     personas: { concise: { instructions: "Be concise.", model: "persona-model", isolation: "worktree" } },
   };
+  assert.throws(() => resolveProfile(config, { agentType: "toString" }), /Unknown agent_type/);
+  assert.throws(() => resolveProfile(config, { agentType: "reviewer", persona: "constructor" }), /Unknown persona/);
   assert.deepEqual(
     resolveProfile(config, {
       agentType: "reviewer",
@@ -210,21 +249,6 @@ test("profile resolution applies explicit overrides before profile and persona d
     },
   );
 });
-
-function withAgentDir(run: (cwd: string) => void) {
-  const cwd = mkdtempSync(join(tmpdir(), "pi-subagent-config-test-"));
-  const agentDir = mkdtempSync(join(tmpdir(), "pi-subagent-agent-dir-"));
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  try {
-    run(cwd);
-  } finally {
-    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previous;
-    rmSync(cwd, { recursive: true, force: true });
-    rmSync(agentDir, { recursive: true, force: true });
-  }
-}
 
 test("fusion mode is off by default and adds tiered profiles when enabled", () => {
   withAgentDir((cwd) => {
@@ -268,11 +292,20 @@ test("fusion mode is off by default and adds tiered profiles when enabled", () =
     assert.equal(loadSubagentConfig(cwd, true).profiles.sidekick, undefined);
     assert.equal(loadSubagentConfig(cwd, false).profiles.sidekick?.tier, "medium");
 
-    // Resuming a Fusion child still works after the mode is off, without changing other profiles.
+    // Resuming a Fusion child still works after the mode is off, without changing other profiles,
+    // and preserves Fusion defaults underneath partial user overrides (DA-25).
+    saveConfigDocument(
+      "global",
+      cwd,
+      JSON.stringify({ fusion: false, profiles: { reviewer: { model: "custom/rev" } } }),
+    );
     const resumable = loadSubagentConfig(cwd, true, { resumable: true });
     assert.equal(resumable.fusion, false);
     assert.equal(resumable.profiles.sidekick?.tier, "medium");
     assert.equal(resumable.profiles.explore?.tier, undefined);
+    assert.equal(resumable.profiles.reviewer?.model, "custom/rev");
+    assert.equal(resumable.profiles.reviewer?.capability, "execute");
+    assert.match(resumable.profiles.reviewer?.instructions ?? "", /Do not edit files/);
   });
 });
 
@@ -339,7 +372,7 @@ test("restrictive children block unclassified tools at call time, including late
     reason: 'Tool "late_extension_tool" is not permitted for this subagent.',
   });
   assert.equal(guard({ toolName: "bash" }).block, true);
-  // codemode is allowed; the tools a script calls are checked one by one.
+  // codemode is allowed in-process (models: false in read-only); nested tool calls pass tool_call.
   assert.equal(guard({ toolName: "codemode" }), undefined);
 
   const unrestricted = new Map<string, unknown>();
@@ -348,11 +381,7 @@ test("restrictive children block unclassified tools at call time, including late
 });
 
 test("profiles carry runtime, tool allowlist, and resource switches without touching personas", () => {
-  const cwd = mkdtempSync(join(tmpdir(), "pi-subagent-config-test-"));
-  const agentDir = mkdtempSync(join(tmpdir(), "pi-subagent-agent-dir-"));
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  try {
+  withAgentDir((cwd) => {
     saveConfigDocument(
       "global",
       cwd,
@@ -373,6 +402,25 @@ test("profiles carry runtime, tool allowlist, and resource switches without touc
       /runtime must be one of/,
     );
     assert.throws(() => saveConfigDocument("global", cwd, '{"profiles":{"bad":{"tools":[]}}}'), /non-empty array/);
+    // Raw disk files with empty tools: [] are ignored rather than disabling every tool (DA-25).
+    writeFileSync(subagentConfigPath("global", cwd), JSON.stringify({ profiles: { emptyTools: { tools: [] } } }));
+    assert.equal(loadSubagentConfig(cwd, false).profiles.emptyTools?.tools, undefined);
+
+    saveConfigDocument(
+      "global",
+      cwd,
+      JSON.stringify({
+        profiles: {
+          reviewer: {
+            capability: "execute",
+            runtime: "process",
+            tools: ["read", "bash"],
+            skills: false,
+            contextFiles: false,
+          },
+        },
+      }),
+    );
     const profile = resolveProfile(loadSubagentConfig(cwd, false), { agentType: "reviewer" });
     assert.deepEqual(profile.childOptions, {
       runtime: "process",
@@ -388,12 +436,7 @@ test("profiles carry runtime, tool allowlist, and resource switches without touc
       contextFiles: true,
       extensions: true,
     });
-  } finally {
-    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previous;
-    rmSync(cwd, { recursive: true, force: true });
-    rmSync(agentDir, { recursive: true, force: true });
-  }
+  });
 });
 
 test("an exact tool allowlist narrows the capability at call time", () => {
@@ -408,7 +451,7 @@ test("an exact tool allowlist narrows the capability at call time", () => {
   assert.equal(handlers.get("tool_call")!({ toolName: "write" }).block, true);
 });
 
-test("process children start the same Pi build with the profile's switches and the bridge", () => {
+test("process children start the same Pi build with switches, --exclude-tools, and the bridge", () => {
   const task = {
     capability: "read-only",
     reasoningEffort: "low",
@@ -429,9 +472,15 @@ test("process children start the same Pi build with the profile's switches and t
     "low",
     "--no-approve",
   ]);
+  const excludeIndex = args.indexOf("--exclude-tools");
+  assert.ok(excludeIndex >= 0, "process children should pass --exclude-tools");
+  const excluded = args[excludeIndex + 1]!.split(",");
+  assert.ok(excluded.includes("spawn_subagent"));
+  assert.ok(excluded.includes("bash"));
+  assert.ok(excluded.includes("codemode"), "process read-only should exclude codemode");
   assert.ok(args.includes("--no-skills") && args.includes("--no-context-files") && args.includes("--no-extensions"));
   assert.match(args.at(-1)!, /child-bridge\.ts$/);
-  assert.ok(!args.includes("--tools"), "the bridge filters tools so defaultTools such as codemode still apply");
+  assert.ok(!args.includes("--tools"), "the bridge filters tools so defaultTools still apply");
 });
 
 test("process children run the same Pi entry script, following a pi symlink", () => {
@@ -452,4 +501,77 @@ test("process children run the same Pi entry script, following a pi symlink", ()
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("config & fork property (P-05): trust isolation, fusion safety, prototype rejection, and clean forks", () => {
+  const rand = makeRng(0xc0ff3305);
+  withAgentDir((cwd) => {
+    for (let trial = 0; trial < 35; trial++) {
+      const globalFusion = rand() < 0.5;
+      const projectFusion = rand() < 0.5 ? true : rand() < 0.5 ? false : undefined;
+      const trusted = rand() < 0.5;
+      const resumable = rand() < 0.5;
+      const fusionOverride = rand() < 0.3 ? rand() < 0.5 : undefined;
+
+      saveConfigDocument(
+        "global",
+        cwd,
+        JSON.stringify({
+          fusion: globalFusion,
+          profiles: {
+            reviewer: { model: `global/rev-${trial}` },
+            verifier: { model: `global/ver-${trial}` },
+          },
+        }),
+      );
+      saveConfigDocument(
+        "project",
+        cwd,
+        JSON.stringify({
+          ...(projectFusion !== undefined ? { fusion: projectFusion } : {}),
+          profiles: {
+            projectOnly: { capability: "read-only", instructions: `proj-${trial}` },
+          },
+        }),
+      );
+
+      const loaded = loadSubagentConfig(cwd, trusted, { resumable, fusion: fusionOverride });
+      if (!trusted) {
+        assert.equal(loaded.profiles.projectOnly, undefined, "untrusted project must not affect config");
+      } else {
+        assert.equal(loaded.profiles.projectOnly?.capability, "read-only");
+      }
+      if (fusionOverride === undefined && !globalFusion) {
+        assert.equal(loaded.fusion, false, "project fusion=true must never enable Fusion alone");
+      }
+      if (loaded.fusion || resumable) {
+        assert.equal(loaded.profiles.reviewer?.capability, "execute");
+        assert.match(loaded.profiles.reviewer?.instructions ?? "", /Do not edit files/);
+        assert.equal(loaded.profiles.verifier?.capability, "execute");
+      }
+      for (const bad of ["toString", "valueOf", "constructor", "__proto__", "hasOwnProperty"]) {
+        assert.throws(() => resolveProfile(loaded, { agentType: bad }), /Unknown agent_type/);
+      }
+
+      // Random message stream forkConversation invariants.
+      const count = 2 + Math.floor(rand() * 10);
+      const msgs: unknown[] = [];
+      for (let i = 0; i < count; i++) {
+        const pick = rand();
+        if (pick < 0.35) msgs.push(user(rand() < 0.2 ? "   " : `u-${trial}-${i}`));
+        else if (pick < 0.7) msgs.push(assistant(rand() < 0.25 ? "  " : `a-${trial}-${i}`));
+        else msgs.push({ role: "toolResult", toolCallId: `t-${i}`, toolName: "read", content: [], isError: false });
+      }
+      const mode = rand() < 0.4 ? "all" : 1 + Math.floor(rand() * 3);
+      const forked = forkConversation(msgs, mode);
+      if (forked.length > 0) assert.equal(forked[0]?.role, "user", "fork must start with a user turn");
+      for (const msg of forked) {
+        assert.ok(msg.role === "user" || msg.role === "assistant");
+        if (msg.role === "assistant") {
+          assert.ok(msg.content.every((part) => part.type === "text" && part.text.trim().length > 0));
+          assert.equal(msg.stopReason, "stop");
+        }
+      }
+    }
+  });
 });

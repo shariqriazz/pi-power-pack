@@ -56,9 +56,15 @@ export async function createAgentWorktree(exec: Exec, cwd: string, label: string
 
 export async function discardAgentWorktree(exec: Exec, info: WorktreeInfo) {
   const remove = await exec("git", ["-C", info.repoRoot, "worktree", "remove", "--force", info.path]);
-  if (remove.code !== 0) throw commandError("git worktree remove", remove);
+  if (remove.code !== 0) {
+    if (fs.existsSync(info.path)) throw commandError("git worktree remove", remove);
+    await exec("git", ["-C", info.repoRoot, "worktree", "prune"]);
+  }
   const branch = await exec("git", ["-C", info.repoRoot, "branch", "-D", info.branch]);
-  if (branch.code !== 0) throw commandError("git branch -D", branch);
+  if (branch.code !== 0) {
+    const exists = await exec("git", ["-C", info.repoRoot, "rev-parse", "--verify", `refs/heads/${info.branch}`]);
+    if (exists.code === 0) throw commandError("git branch -D", branch);
+  }
 }
 
 export async function inspectAgentWorktree(exec: Exec, info: WorktreeInfo) {
@@ -90,22 +96,26 @@ export async function applyAgentWorktreeTo(exec: Exec, info: WorktreeInfo, targe
   if (mark.code !== 0) throw commandError("git add -N", mark);
   const baseCommit =
     info.baseCommit ?? (await checked(exec, "git", ["-C", info.repoRoot, "merge-base", "HEAD", info.branch]));
-  const diff = await exec("git", ["-C", info.path, "diff", "--binary", baseCommit]);
-  if (diff.code !== 0) throw commandError("git diff", diff);
-  if (!diff.stdout.trim()) return { action: "patch" as const, changed: false, files: [] as string[] };
 
-  const names = await checked(exec, "git", ["-C", info.path, "diff", "--name-only", baseCommit]);
-  const patchPath = path.join(getAgentDir(), "subagent-worktrees", `.apply-${randomUUID()}.patch`);
-  fs.writeFileSync(patchPath, diff.stdout, { mode: 0o600 });
+  const patchDir = path.join(getAgentDir(), "subagent-worktrees");
+  fs.mkdirSync(patchDir, { recursive: true, mode: 0o700 });
+  const patchPath = path.join(patchDir, `.apply-${randomUUID()}.patch`);
   try {
+    const diff = await exec("git", ["-C", info.path, "diff", "--binary", `--output=${patchPath}`, baseCommit]);
+    if (diff.code !== 0) throw commandError("git diff", diff);
+    if (!fs.existsSync(patchPath) || fs.statSync(patchPath).size === 0) {
+      return { action: "patch" as const, changed: false, files: [] as string[] };
+    }
+    fs.chmodSync(patchPath, 0o600);
+    const names = await checked(exec, "git", ["-C", info.path, "diff", "--name-only", baseCommit]);
     const check = await exec("git", ["-C", targetCwd, "apply", "--check", "--whitespace=nowarn", patchPath]);
     if (check.code !== 0) throw commandError("git apply --check", check);
     const apply = await exec("git", ["-C", targetCwd, "apply", "--whitespace=nowarn", patchPath]);
     if (apply.code !== 0) throw commandError("git apply", apply);
+    return { action: "patch" as const, changed: true, files: names.split(/\r?\n/).filter(Boolean) };
   } finally {
     fs.rmSync(patchPath, { force: true });
   }
-  return { action: "patch" as const, changed: true, files: names.split(/\r?\n/).filter(Boolean) };
 }
 
 export function applyAgentWorktree(exec: Exec, info: WorktreeInfo) {

@@ -14,22 +14,22 @@ Delegate only when the user explicitly asks for it. Task size or convenience is 
 
 ## Choose the operation
 
-- `spawn_agent` starts one background child; `task` starts a batch of independent children and reserves capacity for all of them or none. Both return as soon as the children start.
-- `send_message` steers a running child or starts the next turn of an idle one. Use it instead of spawning a duplicate.
-- `resume_from` on `spawn_agent` continues a finished or cancelled child with its full transcript, including children from earlier Pi sessions. It keeps the child's stored profile, capability, worktree and available model unless overridden. A loaded child rejects overrides.
-- `check_agent` shows one child's current activity. `wait_agent` collects results that are already available and lists the rest as pending; it never blocks.
-- `close_agent` stops exact running children and keeps their partial transcripts.
-- Use `list_agents` or `list_agent_profiles` only when you need live ids, profiles, personas, or defaults for an immediate decision.
+- `spawn_subagent` starts one background child; `task` starts a batch of independent children and reserves capacity for all of them or none. Both return as soon as the children start.
+- `send_subagent_message` steers a running child or starts the next turn of an idle one. Use it instead of spawning a duplicate.
+- `resume_from` on `spawn_subagent` continues a finished or cancelled child with its full transcript, including children from earlier Pi sessions. It keeps the child's stored profile, capability, worktree and available model unless overridden. A loaded child rejects overrides.
+- `check_subagent` shows one child's current activity. `wait_subagent` collects results that are already available and lists the rest as pending; it never blocks.
+- `close_subagent` stops exact running children and keeps their partial transcripts.
+- Use `list_subagents` or `list_subagent_profiles` only when you need live ids, profiles, personas, or defaults for an immediate decision.
 
 ## Wait by notification
 
-When a child finishes, its summary arrives as a new message that starts your next turn. Results that land while you are still working are held and delivered together when your turn ends; one that `wait_agent` already returned is not delivered again.
+When a child finishes, its summary arrives as a new message that starts your next turn. Results that land while you are still working are held and delivered together when your turn ends; one that `wait_subagent` already returned is not delivered again.
 
 After ordinary background dispatch (not a dependent Fusion handoff):
 
 1. Continue only parent work that is independently useful to the requested result.
 2. If none remains, end the turn. A short progress note is enough when the user needs one.
-3. Do not call `wait_agent`, `list_agents`, or `check_agent` in the same turn just because a child started. Ending the turn is the waiting mechanism.
+3. Do not call `wait_subagent`, `list_subagents`, or `check_subagent` in the same turn just because a child started. Ending the turn is the waiting mechanism.
 4. When a result message starts your turn, treat it as the child's result and continue the original task: reconcile it, launch any queued follow-up work, and otherwise keep waiting for the remaining results. Do not wait for the user or call a status tool to fetch the same result.
 5. When some children have finished and others are still running, never end a turn with an empty message; to the user that looks like a freeze. Write one short line, such as `3 of 5 workers done; waiting on the rest`, and end the turn.
 
@@ -56,7 +56,7 @@ Give each child the narrowest capability that can finish the work:
 - `read-write`: inspection plus direct file edits, without command execution.
 - `all`: everything, including extension tools no other mode allows. Use it only when the work needs that.
 
-Use an existing profile or persona when one fits; check `list_agent_profiles` rather than inventing names. Omit model and thinking overrides so children inherit the parent's, or the tier the user configured for their profile. Never move children to a more expensive model or higher thinking level unless the user asked; a batch of ten children multiplies that cost by ten. When an override is needed, use only a provider and model the current Pi registry exposes.
+Use an existing profile or persona when one fits; check `list_subagent_profiles` rather than inventing names. Omit model and thinking overrides so children inherit the parent's, or the tier the user configured for their profile. Never move children to a more expensive model or higher thinking level unless the user asked; a batch of ten children multiplies that cost by ten. When an override is needed, use only a provider and model the current Pi registry exposes.
 
 Keep `isolation` at `none` for read-only work and for writers with clearly separate files. When two or more children will write concurrently in a repository that compiles or typechecks, give each writer `isolation: "worktree"`, because half-finished edits in one checkout break each other's builds. Worktree isolation needs a clean source checkout; commit or stash first, or run the writers one after another. Isolation does not authorize publishing.
 
@@ -64,9 +64,9 @@ Keep `isolation` at `none` for read-only work and for writers with clearly separ
 
 Parallelize independent reads freely, and concurrent writes only across clearly separate files. You stay responsible for resolving contradictions and validating the combined result.
 
-Children can send you updates, ask blocking questions, and message peers. Answer a question with `reply_question`; when the answer needs the user's authority, ask the user instead of inventing one.
+Children can send you updates, ask blocking questions, and message peers. Answer a question with `reply_subagent_question`; when the answer needs the user's authority, ask the user instead of inventing one.
 
-Inspect a finished worktree child with `apply_agent_changes` before integrating it. Prefer `patch` when the source checkout has unrelated changes. Use `cherry-pick` or `merge` only on a clean checkout; both are tried in a temporary worktree first. Use `discard` only when losing that worktree is intended.
+Inspect a finished worktree child with `apply_subagent_changes` before integrating it. Prefer `patch` when the source checkout has unrelated changes. Use `cherry-pick` or `merge` only on a clean checkout; both are tried in a temporary worktree first. Use `discard` only when losing that worktree is intended.
 
 ## Completion gate
 

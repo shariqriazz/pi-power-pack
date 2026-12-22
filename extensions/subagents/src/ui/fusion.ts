@@ -38,10 +38,15 @@ export function fusionUsage(branch: SessionEntry[]) {
   }
   return (
     [...totals]
-      .map(
-        ([role, t]) =>
-          `${role}: ${t.tokens.toLocaleString("en-US")} tokens · ${t.missing ? "cost unavailable" : `$${t.cost.toFixed(4)}`}`,
-      )
+      .map(([role, t]) => {
+        const costText =
+          t.cost > 0
+            ? `$${t.cost.toFixed(4)}${t.missing ? " (partial)" : ""}`
+            : t.missing
+              ? "cost unavailable"
+              : `$${t.cost.toFixed(4)}`;
+        return `${role}: ${t.tokens.toLocaleString("en-US")} tokens · ${costText}`;
+      })
       .join("\n") || "No recorded usage on this branch."
   );
 }
@@ -119,7 +124,7 @@ export function createFusionControls(pi: ExtensionAPI) {
       else if (action === "medium" || action === "light") {
         const model = await openModelPicker(ctx, {
           title: `Fusion ${action} tier · this session`,
-          currentModel: tiers[action]?.model ?? config(ctx).tiers[action]?.model,
+          currentModel: tiers[action]?.model ?? config(ctx).tiers[action]?.model ?? "inherit",
           extraChoices: [{ id: "inherit", label: "Inherit lead model" }],
         });
         if (!model) return;

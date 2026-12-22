@@ -2,14 +2,7 @@
  * Backend interface for Pi subagent runtimes (in-process SDK and RPC child process).
  */
 
-import type { BackendName, SpawnTask, SubagentEvent, SubagentMeta } from "./domain.ts";
-
-export interface BackendCapabilities {
-  /** Can send() steer a live run (vs. only starting a fresh run when idle). */
-  readonly steering: boolean;
-  readonly modelSelection: boolean;
-  readonly reasoningEffort: boolean;
-}
+import type { SpawnTask, SubagentEvent, SubagentMeta } from "./domain.ts";
 
 /**
  * Buffered single-consumer event channel. Events pushed before `subscribe()`
@@ -88,10 +81,6 @@ export interface SubagentSession {
 }
 
 export interface SubagentBackend {
-  readonly name: BackendName;
-  readonly capabilities: BackendCapabilities;
-  /** Probe Pi backend availability. */
-  available(): Promise<boolean>;
   /**
    * Spawn a session. Calling `session.dispose()` interrupts/kills the
    * underlying session or process and ends its event channel.

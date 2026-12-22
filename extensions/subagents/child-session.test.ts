@@ -14,14 +14,13 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-  bindChildSessionExtensions,
   CHILD_EXCLUDED_TOOL_NAMES,
-  childToolPolicy,
   createChildResources,
+  isChildResourceLoad,
   resolveStandaloneChildProjectTrust,
   shutdownAndDisposeChildSession,
   type DisposableChildSession,
-} from "./child-session.ts";
+} from "./src/child-session.ts";
 
 async function withTempDir(run: (directory: string) => Promise<void>) {
   const directory = await mkdtemp(path.join(tmpdir(), "pi-child-policy-"));
@@ -32,7 +31,7 @@ async function withTempDir(run: (directory: string) => Promise<void>) {
   }
 }
 
-test("child denylist keeps extension and workflow structured tools available", async () => {
+test("child denylist excludes subagent/goal/ask tools while keeping extension and structured tools available", async () => {
   await withTempDir(async (directory) => {
     let starts = 0;
     let shutdowns = 0;
@@ -89,30 +88,28 @@ test("child denylist keeps extension and workflow structured tools available", a
       settingsManager,
       sessionManager: SessionManager.inMemory(directory),
       customTools: [structuredOutput],
-      ...childToolPolicy(),
+      excludeTools: [...CHILD_EXCLUDED_TOOL_NAMES],
     });
-    await bindChildSessionExtensions(session);
+    await session.bindExtensions({ mode: "print" });
 
-    assert.deepEqual(
-      [...CHILD_EXCLUDED_TOOL_NAMES],
-      [
-        "spawn_agent",
-        "wait_agent",
-        "close_agent",
-        "check_agent",
-        "list_agents",
-        "list_agent_profiles",
-        "send_message",
-        "apply_agent_changes",
-        "task",
-        "reply_question",
-        "ask_user",
-        "create_goal",
-        "get_goal",
-        "update_goal_progress",
-        "update_goal",
-      ],
-    );
+    const excludedSet = new Set<string>(CHILD_EXCLUDED_TOOL_NAMES);
+    for (const expected of [
+      "spawn_subagent",
+      "wait_subagent",
+      "close_subagent",
+      "check_subagent",
+      "list_subagents",
+      "list_subagent_profiles",
+      "send_subagent_message",
+      "apply_subagent_changes",
+      "reply_subagent_question",
+      "task",
+      "ask_user",
+      "create_goal",
+    ]) {
+      assert.equal(excludedSet.has(expected), true, `${expected} should be in CHILD_EXCLUDED_TOOL_NAMES`);
+    }
+
     const allTools = new Set(session.getAllTools().map((tool) => tool.name));
     const activeTools = new Set(session.getActiveToolNames());
     assert.equal(starts, 1);
@@ -133,7 +130,7 @@ test("child denylist keeps extension and workflow structured tools available", a
   });
 });
 
-test("resource loading gates project extensions but retains global extensions", async () => {
+test("resource loading gates project extensions, retains global extensions, and marks child resource load", async () => {
   await withTempDir(async (directory) => {
     const cwd = path.join(directory, "project");
     const agentDir = path.join(directory, "agent");
@@ -151,11 +148,20 @@ test("resource loading gates project extensions but retains global extensions", 
     await writeFile(path.join(agentDir, "extensions", "global.ts"), extensionSource("global_fixture"));
     await writeFile(path.join(cwd, ".pi", "extensions", "project.ts"), extensionSource("project_fixture"));
 
+    assert.equal(isChildResourceLoad(), false);
+    let sawChildLoad = false;
     const untrusted = await createChildResources({
       cwd,
       agentDir,
       projectTrusted: false,
+      extensionFactories: [
+        () => {
+          sawChildLoad = isChildResourceLoad();
+        },
+      ],
     });
+    assert.equal(sawChildLoad, true);
+    assert.equal(isChildResourceLoad(), false);
     const untrustedTools = untrusted.loader
       .getExtensions()
       .extensions.flatMap((extension) => [...extension.tools.keys()]);

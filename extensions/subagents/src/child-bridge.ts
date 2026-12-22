@@ -8,7 +8,7 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { CHILD_EXCLUDED_TOOL_NAMES } from "../../shared/child-session.ts";
+import { CHILD_EXCLUDED_TOOL_NAMES } from "./child-session.ts";
 import { childToolAllowed } from "./backends/pi.ts";
 import type { CapabilityMode } from "./config.ts";
 import { hideFusionSkill, installFusionReview } from "./fusion.ts";
@@ -18,6 +18,7 @@ export const CHILD_CAPABILITY_ENV = "PI_SUBAGENT_CAPABILITY";
 export const CHILD_TOOLS_ENV = "PI_SUBAGENT_TOOLS";
 export const CHILD_REVIEW_ENV = "PI_SUBAGENT_REVIEW_TURNS";
 export const CHILD_BRIDGE_ENV = "PI_SUBAGENT_BRIDGE";
+export const CHILD_BRIDGE_TOKEN_ENV = "PI_SUBAGENT_BRIDGE_TOKEN";
 /** Prefix that marks bridge traffic among ordinary extension UI requests. */
 export const BRIDGE_MARK = "pi-subagent-bridge:";
 
@@ -29,8 +30,17 @@ export type BridgeRequest =
 
 const excluded = new Set<string>(CHILD_EXCLUDED_TOOL_NAMES);
 
-async function request(ctx: ExtensionContext, body: BridgeRequest, signal?: AbortSignal): Promise<string> {
-  const reply = await ctx.ui.input(`${BRIDGE_MARK}${JSON.stringify(body)}`, "", { signal });
+export function bridgeMarkFor(token?: string): string {
+  return token ? `${BRIDGE_MARK}${token}:` : BRIDGE_MARK;
+}
+
+async function request(
+  ctx: ExtensionContext,
+  mark: string,
+  body: BridgeRequest,
+  signal?: AbortSignal,
+): Promise<string> {
+  const reply = await ctx.ui.input(`${mark}${JSON.stringify(body)}`, "", { signal });
   if (reply === undefined) throw new Error("The parent session did not answer.");
   let parsed: unknown;
   try {
@@ -51,7 +61,13 @@ export default function childBridge(pi: ExtensionAPI) {
   if (process.env[CHILD_ENV] !== "1") return;
   const capability = (process.env[CHILD_CAPABILITY_ENV] ?? "all") as CapabilityMode;
   const allowlist = process.env[CHILD_TOOLS_ENV] ? (JSON.parse(process.env[CHILD_TOOLS_ENV]!) as string[]) : undefined;
-  const allowed = (name: string) => !excluded.has(name) && childToolAllowed(name, capability, allowlist);
+  const mark = bridgeMarkFor(process.env[CHILD_BRIDGE_TOKEN_ENV]);
+  // In process runtime, Pi CLI loads codemode with `models: true`, which can
+  // invoke paid model helpers outside `tool_call`. Exclude codemode in read-only.
+  const allowed = (name: string) =>
+    !excluded.has(name) &&
+    !(capability === "read-only" && name === "codemode") &&
+    childToolAllowed(name, capability, allowlist);
 
   pi.on("tool_call", (event) =>
     allowed(event.toolName)
@@ -69,7 +85,8 @@ export default function childBridge(pi: ExtensionAPI) {
 
   if (process.env[CHILD_BRIDGE_ENV] !== "1") return;
   const limit = Number(process.env[CHILD_REVIEW_ENV]);
-  if (limit > 0) installFusionReview(pi, limit, (question, ctx) => request(ctx, { kind: "ask", question }, ctx.signal));
+  if (limit > 0)
+    installFusionReview(pi, limit, (question, ctx) => request(ctx, mark, { kind: "ask", question }, ctx.signal));
   pi.registerTool({
     name: "message_parent",
     label: "Message Parent",
@@ -78,7 +95,7 @@ export default function childBridge(pi: ExtensionAPI) {
     parameters: Type.Object({ message: Type.String({ description: "Parent update" }) }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       ctx.ui.notify(
-        `${BRIDGE_MARK}${JSON.stringify({ kind: "notify", message: params.message } satisfies BridgeRequest)}`,
+        `${mark}${JSON.stringify({ kind: "notify", message: params.message } satisfies BridgeRequest)}`,
         "info",
       );
       return { content: [{ type: "text", text: "Update sent to parent." }], details: {} };
@@ -91,7 +108,7 @@ export default function childBridge(pi: ExtensionAPI) {
     exposure: "model-only",
     parameters: Type.Object({ question: Type.String({ description: "Parent question" }) }),
     async execute(_id, params, signal, _onUpdate, ctx) {
-      const reply = await request(ctx, { kind: "ask", question: params.question }, signal);
+      const reply = await request(ctx, mark, { kind: "ask", question: params.question }, signal);
       return { content: [{ type: "text", text: `Parent reply:\n${reply}` }], details: {} };
     },
   });
@@ -102,7 +119,7 @@ export default function childBridge(pi: ExtensionAPI) {
     exposure: "model-only",
     parameters: Type.Object({}),
     async execute(_id, _params, signal, _onUpdate, ctx) {
-      const peers = JSON.parse(await request(ctx, { kind: "peers" }, signal)) as Array<{
+      const peers = JSON.parse(await request(ctx, mark, { kind: "peers" }, signal)) as Array<{
         id: string;
         status: string;
         title: string;
@@ -124,7 +141,7 @@ export default function childBridge(pi: ExtensionAPI) {
       message: Type.String({ description: "Message for the peer" }),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
-      await request(ctx, { kind: "peer", id: params.id, message: params.message }, signal);
+      await request(ctx, mark, { kind: "peer", id: params.id, message: params.message }, signal);
       return { content: [{ type: "text", text: `Message sent to ${params.id}.` }], details: { id: params.id } };
     },
   });

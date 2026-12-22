@@ -6,12 +6,11 @@
  * stops the underlying session/process and ends its event channel.
  *
  * The manager also exposes a synchronous `SubagentReadModel` so imperative TUI
- * components can read snapshots and issue fire-and-forget commands directly.
+ * components can read snapshots and issue commands directly.
  */
 
 import type { SubagentBackend, SubagentSession } from "./backend.ts";
 import type {
-  BackendName,
   LiveToolState,
   PeerMessage,
   RunOutcome,
@@ -23,7 +22,7 @@ import type {
   SubagentUsageRecord,
   TranscriptItem,
 } from "./domain.ts";
-import { BackendUnavailableError, ConcurrencyLimitError, latestText, SendError, SpawnError } from "./domain.ts";
+import { ConcurrencyLimitError, latestText, SendError, SpawnError } from "./domain.ts";
 
 export const MAX_TRACKED = 64;
 const STOP_TIMEOUT_MS = 5_000;
@@ -33,17 +32,16 @@ function bounded(text: string) {
   return text.slice(0, ERROR_TEXT_MAX_LENGTH);
 }
 
-/** Resolve with `"ok"` when `operation` finishes before `timeoutMs`, or `"timeout"` otherwise. */
-function withTimeout(operation: Promise<unknown>, timeoutMs: number): Promise<"ok" | "timeout"> {
+/** Resolve with `"ok"`, `"error"`, or `"timeout"` before `timeoutMs`. */
+function withTimeout(operation: Promise<unknown>, timeoutMs: number): Promise<"ok" | "error" | "timeout"> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     operation.then(
       () => "ok" as const,
-      () => "ok" as const,
+      () => "error" as const,
     ),
     new Promise<"timeout">((resolve) => {
       timer = setTimeout(() => resolve("timeout"), timeoutMs);
-      timer.unref?.();
     }),
   ]).finally(() => {
     if (timer) clearTimeout(timer);
@@ -55,7 +53,6 @@ function withTimeout(operation: Promise<unknown>, timeoutMs: number): Promise<"o
 /** Mutable snapshot; exposed to readers via the readonly SubagentSnapshot type. */
 interface MutableSnapshot {
   id: string;
-  backend: BackendName;
   title: string;
   prompt: string;
   cwd: string;
@@ -79,10 +76,16 @@ interface Entry {
   unsubscribe?: () => void;
   liveToolMap: Map<string, LiveToolState>;
   maxConcurrent: number;
-  concurrencyGroup: string;
+  /** True once the underlying session has closed or ended and can no longer accept `send()`. */
+  sessionClosed: boolean;
   /** Idle restart dispatched but RunStarted not folded yet; counts as running
    * so concurrent restarts cannot race past the cap. */
   restarting?: boolean;
+}
+
+interface BatchState {
+  aborted: boolean;
+  deferred: Array<() => void>;
 }
 
 // --- Read model ----------------------------------------------------------------
@@ -90,15 +93,16 @@ interface Entry {
 /** Synchronous bridge for the TUI. Snapshots are live objects; do not mutate. */
 export interface SubagentReadModel {
   list(): ReadonlyArray<SubagentSnapshot>;
-  active(): ReadonlyArray<SubagentSnapshot>;
   get(id: string): SubagentSnapshot | undefined;
+  /** True when the entry is tracked and its underlying session can still accept live `send()` calls. */
+  isLiveSendable(id: string): boolean;
   size(): number;
   /** Any-change notification (footer status, dashboard). */
   subscribe(listener: () => void): () => void;
   /** Per-subagent notification (takeover view). */
   subscribeTo(id: string, listener: () => void): () => void;
-  /** Fire-and-forget: steer/continue a subagent (takeover input). */
-  requestSend(id: string, text: string): void;
+  /** Steer/continue a subagent (takeover input); rejects if delivery fails. */
+  requestSend(id: string, text: string): Promise<void>;
   /** Fire-and-forget: abort a running subagent (dashboard `x`, takeover). */
   requestAbort(id: string): void;
   /** Flat peer-message audit log for the coordination UI. */
@@ -106,8 +110,13 @@ export interface SubagentReadModel {
   recordPeerMessage(message: PeerMessage): void;
   clearWorktree(id: string): void;
   /**
+   * Register the running hook, invoked on every spawn, batch commit, and
+   * idle->running restart so persistence tracks running ownership uniformly.
+   */
+  setOnRunning(hook: ((snaps: ReadonlyArray<SubagentSnapshot>) => void) | undefined): void;
+  /**
    * Register the settle hook. `consumed` is true when an active
-   * wait_agent/close_agent is collecting the result (so it must not also be
+   * wait_subagent/close_subagent is collecting the result (so it must not also be
    * delivered as a follow-up message).
    */
   setOnSettled(hook: ((snap: SubagentSnapshot, consumed: boolean) => void) | undefined): void;
@@ -125,9 +134,9 @@ export interface CancelResult {
 }
 
 export interface SubagentManagerShape {
-  spawn(backend: BackendName, task: SpawnTask): Promise<SubagentSnapshot>;
+  spawn(task: SpawnTask): Promise<SubagentSnapshot>;
   /** Atomically reserve capacity for a complete fan-out before starting it. */
-  spawnBatch(backend: BackendName, tasks: ReadonlyArray<SpawnTask>): Promise<ReadonlyArray<SubagentSnapshot>>;
+  spawnBatch(tasks: ReadonlyArray<SpawnTask>): Promise<ReadonlyArray<SubagentSnapshot>>;
   /**
    * Wait until all listed subagents are settled. Unknown ids are treated as
    * settled (the tool layer validates ids first). While waiting, settles for
@@ -146,10 +155,11 @@ export interface SubagentManagerShape {
 
 // --- Implementation --------------------------------------------------------------
 
-export function createSubagentManager(registry: ReadonlyMap<BackendName, SubagentBackend>): SubagentManagerShape {
+export function createSubagentManager(backend: SubagentBackend): SubagentManagerShape {
   const entries = new Map<string, Entry>();
   const waitInterest = new Map<string, number>();
   const rollingBack = new Set<string>();
+  const pendingBatch = new Map<string, BatchState>();
   const listeners = new Set<() => void>();
   /** One-shot nextChange waiters, swapped out before invocation so waiters
    * re-registering during notification are not visited in the same sweep. */
@@ -159,22 +169,20 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
   const peerMessages: PeerMessage[] = [];
   let counter = 0;
   // The extension passes catalog-safe ids; the counter serves callers that pass none.
+  // A closed non-running entry may be replaced in place when reopening its archived session.
   const allocateId = (preferredId?: string): string => {
-    if (preferredId && !entries.has(preferredId)) return preferredId;
+    if (preferredId) {
+      const existing = entries.get(preferredId);
+      if (!existing || (existing.sessionClosed && existing.snapshot.status !== "running")) return preferredId;
+    }
     let id: string;
     do id = `sa-${++counter}`;
     while (entries.has(id));
     return id;
   };
-  const reservedByGroup = new Map<string, number>();
-  const reservedIn = (group: string) => reservedByGroup.get(group) ?? 0;
-  const reserve = (group: string, count: number) => reservedByGroup.set(group, reservedIn(group) + count);
-  const release = (group: string, count: number) => {
-    const next = reservedIn(group) - count;
-    if (next > 0) reservedByGroup.set(group, next);
-    else reservedByGroup.delete(group);
-  };
+  let reserved = 0;
   let disposed = false;
+  let onRunning: ((snaps: ReadonlyArray<SubagentSnapshot>) => void) | undefined;
   let onSettled: ((snap: SubagentSnapshot, consumed: boolean) => void) | undefined;
   let onUsage: ((snap: SubagentSnapshot, records: ReadonlyArray<SubagentUsageRecord>) => void) | undefined;
 
@@ -200,6 +208,15 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
     }
   };
 
+  const emitRunning = (snaps: ReadonlyArray<SubagentSnapshot>) => {
+    if (disposed || snaps.length === 0) return;
+    try {
+      onRunning?.(snaps);
+    } catch {
+      // Persistence is best-effort and must not break lifecycle state.
+    }
+  };
+
   /** Resolves on the next state change or rejects when `signal` aborts. */
   const nextChange = (signal?: AbortSignal): Promise<void> => {
     if (signal?.aborted) return Promise.reject(new Error("Operation was aborted."));
@@ -222,10 +239,8 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
     });
   };
 
-  const runningCount = (group: string) =>
-    [...entries.values()].filter(
-      (entry) => entry.concurrencyGroup === group && (entry.snapshot.status === "running" || entry.restarting === true),
-    ).length;
+  const runningCount = () =>
+    [...entries.values()].filter((entry) => entry.snapshot.status === "running" || entry.restarting === true).length;
 
   const addInterest = (ids: ReadonlyArray<string>) => {
     for (const id of ids) waitInterest.set(id, (waitInterest.get(id) ?? 0) + 1);
@@ -239,6 +254,7 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
   };
 
   const closeEntry = async (entry: Entry): Promise<void> => {
+    entry.sessionClosed = true;
     entry.unsubscribe?.();
     entry.unsubscribe = undefined;
     try {
@@ -261,7 +277,7 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
     }
   };
 
-  const settle = (entry: Entry, outcome: RunOutcome, persistOnly = false) => {
+  const settle = (entry: Entry, outcome: RunOutcome, options: { persistOnly?: boolean; errorText?: string } = {}) => {
     const s = entry.snapshot;
     entry.restarting = false;
     if (s.status !== "running") return;
@@ -274,13 +290,13 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
         break;
       case "Failed":
         s.status = "error";
-        s.errorText = bounded(outcome.errorText);
+        s.errorText = bounded(options.errorText ?? outcome.errorText);
         // Never let a failed run report the previous run's successful output.
         s.finalText = outcome.partialText ?? "";
         break;
       case "Interrupted":
         s.status = "cancelled";
-        s.errorText = "Run was aborted";
+        s.errorText = bounded(options.errorText ?? "Run was aborted");
         s.finalText = outcome.partialText ?? "";
         break;
     }
@@ -290,18 +306,28 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
     s.queued = [];
     const consumed = (waitInterest.get(s.id) ?? 0) > 0;
     notify(s.id);
-    if (!disposed && outcome.usageRecords?.length) {
-      try {
-        onUsage?.(s, outcome.usageRecords);
-      } catch {
-        // Recording usage must never disturb settlement.
+
+    const deliver = () => {
+      if (!disposed && !rollingBack.has(s.id) && outcome.usageRecords?.length) {
+        try {
+          onUsage?.(s, outcome.usageRecords);
+        } catch {
+          // Recording usage must never disturb settlement.
+        }
       }
-    }
-    try {
-      // During teardown, don't queue results into a shutting-down session.
-      if (!disposed && !rollingBack.has(s.id)) onSettled?.(s, consumed || persistOnly);
-    } catch {
-      // The parent session may be unavailable; settlement stays final.
+      try {
+        // During teardown, don't queue results into a shutting-down session.
+        if (!disposed && !rollingBack.has(s.id)) onSettled?.(s, consumed || Boolean(options.persistOnly));
+      } catch {
+        // The parent session may be unavailable; settlement stays final.
+      }
+    };
+
+    const batch = pendingBatch.get(s.id);
+    if (batch) {
+      batch.deferred.push(deliver);
+    } else {
+      deliver();
     }
     pruneSettled();
   };
@@ -383,39 +409,31 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
     notify(s.id);
   };
 
-  const spawnInternal = async (
-    backendName: BackendName,
-    task: SpawnTask,
-    preReserved = false,
-  ): Promise<SubagentSnapshot> => {
-    const group = task.concurrencyGroup ?? "default";
+  const spawnInternal = async (task: SpawnTask, preReserved = false, batch?: BatchState): Promise<SubagentSnapshot> => {
     if (!preReserved) {
       if (disposed) {
         throw new SpawnError({ message: "Subagent manager is shutting down." });
       }
-      if (runningCount(group) + reservedIn(group) >= task.maxConcurrent) {
+      if (runningCount() + reserved >= task.maxConcurrent) {
         throw new ConcurrencyLimitError({
           message: `Max ${task.maxConcurrent} Pi subagents can run concurrently. Let one finish or close one before spawning another. Use /subagents config to change maxConcurrent.`,
         });
       }
-      reserve(group, 1);
+      reserved += 1;
     }
 
     try {
-      const backend = registry.get(backendName);
-      if (!backend) {
-        throw new BackendUnavailableError({ message: `Unknown backend "${backendName}".` });
-      }
-      if (!(await backend.available())) {
-        throw new BackendUnavailableError({
-          message: `Backend "${backendName}" is not available on this machine (binary/SDK/credentials missing).`,
+      if (disposed || batch?.aborted) {
+        throw new SpawnError({
+          message: disposed ? "Subagent manager is shutting down." : "Subagent batch aborted.",
         });
       }
-
       const session = await backend.spawn(task);
-      if (disposed) {
+      if (disposed || batch?.aborted) {
         await withTimeout(session.dispose(), STOP_TIMEOUT_MS);
-        throw new SpawnError({ message: "Subagent manager shut down while spawning." });
+        throw new SpawnError({
+          message: disposed ? "Subagent manager shut down while spawning." : "Subagent batch aborted.",
+        });
       }
 
       const id = allocateId(task.preferredId);
@@ -423,7 +441,6 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
       const entry: Entry = {
         snapshot: {
           id,
-          backend: backendName,
           title: task.title,
           prompt: task.prompt,
           cwd: task.cwd,
@@ -440,13 +457,16 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
         session,
         liveToolMap: new Map(),
         maxConcurrent: task.maxConcurrent,
-        concurrencyGroup: group,
+        sessionClosed: false,
       };
       entries.set(id, entry);
+      if (batch) pendingBatch.set(id, batch);
+      else emitRunning([entry.snapshot]);
 
       entry.unsubscribe = session.subscribe(
         (event) => foldEvent(entry, event),
         () => {
+          entry.sessionClosed = true;
           if (entry.snapshot.status === "running") {
             settle(entry, {
               _tag: "Failed",
@@ -460,61 +480,70 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
       return entry.snapshot;
     } finally {
       if (!preReserved) {
-        release(group, 1);
+        reserved = Math.max(0, reserved - 1);
         notify();
       }
     }
   };
 
-  const spawn = (backendName: BackendName, task: SpawnTask) => spawnInternal(backendName, task, false);
+  const spawn = (task: SpawnTask) => spawnInternal(task, false);
 
-  const spawnBatch = async (
-    backendName: BackendName,
-    tasks: ReadonlyArray<SpawnTask>,
-  ): Promise<ReadonlyArray<SubagentSnapshot>> => {
+  const spawnBatch = async (tasks: ReadonlyArray<SpawnTask>): Promise<ReadonlyArray<SubagentSnapshot>> => {
     if (tasks.length === 0) return [];
     const limit = Math.min(...tasks.map((task) => task.maxConcurrent));
-    const groups = new Set(tasks.map((task) => task.concurrencyGroup ?? "default"));
-    if (groups.size !== 1) {
-      throw new SpawnError({ message: "A batch must use one concurrency group." });
-    }
-    const group = [...groups][0]!;
     if (disposed) {
       throw new SpawnError({ message: "Subagent manager is shutting down." });
     }
-    if (runningCount(group) + reservedIn(group) + tasks.length > limit) {
+    if (runningCount() + reserved + tasks.length > limit) {
       throw new ConcurrencyLimitError({
-        message: `Cannot start ${tasks.length} tasks atomically: ${runningCount(group)} running and ${reservedIn(group)} reserved with maxConcurrent ${limit}.`,
+        message: `Cannot start ${tasks.length} tasks atomically: ${runningCount()} running and ${reserved} reserved with maxConcurrent ${limit}.`,
       });
     }
-    reserve(group, tasks.length);
+    reserved += tasks.length;
 
-    const started: SubagentSnapshot[] = [];
+    const batch: BatchState = { aborted: false, deferred: [] };
     try {
-      const results = await Promise.all(
-        tasks.map(async (task) => {
-          const snapshot = await spawnInternal(backendName, task, true);
-          started.push(snapshot);
-          return snapshot;
-        }),
+      const outcomes = await Promise.allSettled(
+        tasks.map((task) =>
+          spawnInternal(task, true, batch).catch((error) => {
+            batch.aborted = true;
+            throw error;
+          }),
+        ),
       );
-      return results;
-    } catch (error) {
-      for (const snapshot of started) rollingBack.add(snapshot.id);
-      await Promise.all(
-        started.map(async (snapshot) => {
-          const entry = entries.get(snapshot.id);
-          if (!entry) return;
-          entries.delete(snapshot.id);
-          await withTimeout(entry.session.interrupt(), STOP_TIMEOUT_MS);
-          await withTimeout(closeEntry(entry), STOP_TIMEOUT_MS);
-        }),
-      );
-      for (const snapshot of started) rollingBack.delete(snapshot.id);
-      notify();
-      throw error;
+      const firstRejected = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
+      const started = outcomes
+        .filter((outcome): outcome is PromiseFulfilledResult<SubagentSnapshot> => outcome.status === "fulfilled")
+        .map((outcome) => outcome.value);
+
+      if (firstRejected) {
+        batch.aborted = true;
+        batch.deferred.length = 0;
+        for (const snapshot of started) {
+          pendingBatch.delete(snapshot.id);
+          rollingBack.add(snapshot.id);
+        }
+        await Promise.all(
+          started.map(async (snapshot) => {
+            const entry = entries.get(snapshot.id);
+            if (!entry) return;
+            entries.delete(snapshot.id);
+            await withTimeout(entry.session.interrupt(), STOP_TIMEOUT_MS);
+            await withTimeout(closeEntry(entry), STOP_TIMEOUT_MS);
+          }),
+        );
+        for (const snapshot of started) rollingBack.delete(snapshot.id);
+        notify();
+        throw firstRejected.reason;
+      }
+
+      for (const snapshot of started) pendingBatch.delete(snapshot.id);
+      emitRunning(started);
+      const deferred = batch.deferred.splice(0);
+      for (const run of deferred) run();
+      return started;
     } finally {
-      release(group, tasks.length);
+      reserved = Math.max(0, reserved - tasks.length);
       notify();
     }
   };
@@ -542,15 +571,18 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
     }
   };
 
-  /** Interrupt one running entry, force-closing its session after 5s. */
+  /** Interrupt one running entry, force-closing its session on failure or timeout. */
   const abortEntry = async (entry: Entry): Promise<void> => {
     if (entry.snapshot.status !== "running") return;
     const outcome = await withTimeout(entry.session.interrupt(), STOP_TIMEOUT_MS);
-    if (outcome === "timeout") {
-      // Settle before closing so the channel-ended fallback cannot win with the wrong reason.
-      settle(entry, { _tag: "Interrupted" });
-      entry.snapshot.errorText = "Abort deadline exceeded; session was force-disposed";
-      notify(entry.snapshot.id);
+    if (outcome !== "ok") {
+      // Settle with the terminal errorText before closing so onSettled sees the real reason
+      // and the channel-ended fallback cannot win with the wrong status.
+      const errorText =
+        outcome === "timeout"
+          ? "Abort deadline exceeded; session was force-disposed"
+          : "Interrupt failed; session was force-disposed";
+      settle(entry, { _tag: "Interrupted", partialText: latestText(entry.snapshot) || undefined }, { errorText });
       await withTimeout(closeEntry(entry), STOP_TIMEOUT_MS);
     }
   };
@@ -565,8 +597,33 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
     addInterest(runningIds);
     try {
       await Promise.all(running.map(abortEntry));
-      while (running.some((entry) => entry.snapshot.status === "running")) {
-        await nextChange();
+      const deadline = Date.now() + STOP_TIMEOUT_MS;
+      while (!disposed && running.some((entry) => entry.snapshot.status === "running")) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          await Promise.all(
+            running
+              .filter((entry) => entry.snapshot.status === "running")
+              .map(async (entry) => {
+                settle(
+                  entry,
+                  { _tag: "Interrupted", partialText: latestText(entry.snapshot) || undefined },
+                  { errorText: "Abort deadline exceeded; session was force-disposed" },
+                );
+                await withTimeout(closeEntry(entry), STOP_TIMEOUT_MS);
+              }),
+          );
+          break;
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), remaining);
+        try {
+          await nextChange(controller.signal);
+        } catch {
+          // Deadline elapsed; loop re-checks and force-settles any remaining runners.
+        } finally {
+          clearTimeout(timer);
+        }
       }
     } finally {
       releaseInterest(runningIds);
@@ -588,9 +645,12 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
     if (!entry || disposed) {
       throw new SendError({ message: `Subagent "${id}" is no longer tracked.` });
     }
+    if (entry.sessionClosed) {
+      throw new SendError({ message: "Subagent session is closed." });
+    }
     // Restarting a settled subagent occupies a running slot again; steering does not.
     if (entry.snapshot.status !== "running") {
-      if (runningCount(entry.concurrencyGroup) + reservedIn(entry.concurrencyGroup) >= entry.maxConcurrent) {
+      if (runningCount() + reserved >= entry.maxConcurrent) {
         throw new SendError({
           message: `Max ${entry.maxConcurrent} Pi subagents can run concurrently; restarting "${id}" would exceed that.`,
         });
@@ -607,19 +667,30 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
       } catch (error) {
         entry.restarting = false;
         Object.assign(snapshot, previous);
+        if (error instanceof SendError && /closed/i.test(error.message)) {
+          entry.sessionClosed = true;
+        }
         notify(snapshot.id);
         throw error;
       }
+      if (snapshot.status === "running") emitRunning([snapshot]);
       return;
     }
-    await entry.session.send(text);
+    try {
+      await entry.session.send(text);
+    } catch (error) {
+      if (error instanceof SendError && /closed/i.test(error.message)) {
+        entry.sessionClosed = true;
+      }
+      throw error;
+    }
   };
 
   const disposeAll = async (): Promise<void> => {
     const all = [...entries.values()];
     for (const entry of all) {
       if (entry.snapshot.status === "running") {
-        settle(entry, { _tag: "Interrupted", partialText: latestText(entry.snapshot) }, true);
+        settle(entry, { _tag: "Interrupted", partialText: latestText(entry.snapshot) }, { persistOnly: true });
       }
     }
     disposed = true;
@@ -631,8 +702,11 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
 
   const view: SubagentReadModel = {
     list: () => [...entries.values()].map((entry) => entry.snapshot),
-    active: () => [...entries.values()].map((entry) => entry.snapshot),
     get: (id) => entries.get(id)?.snapshot,
+    isLiveSendable: (id) => {
+      const entry = entries.get(id);
+      return Boolean(entry && !entry.sessionClosed && !disposed);
+    },
     size: () => entries.size,
     subscribe: (listener) => {
       listeners.add(listener);
@@ -650,9 +724,7 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
         if (set.size === 0) idListeners.delete(id);
       };
     },
-    requestSend: (id, text) => {
-      void send(id, text).catch(() => undefined);
-    },
+    requestSend: (id, text) => send(id, text),
     requestAbort: (id) => {
       const entry = entries.get(id);
       if (!entry) return;
@@ -670,6 +742,9 @@ export function createSubagentManager(registry: ReadonlyMap<BackendName, Subagen
       if (!entry) return;
       entry.snapshot.meta = { ...entry.snapshot.meta, worktree: undefined };
       notify(id);
+    },
+    setOnRunning: (hook) => {
+      onRunning = hook;
     },
     setOnSettled: (hook) => {
       onSettled = hook;

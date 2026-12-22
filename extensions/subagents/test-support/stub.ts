@@ -8,18 +8,16 @@
  *   (fresh run);
  * - supports interrupt (RunSettled Interrupted);
  * - fails the run when the prompt starts with "FAIL:";
- * - appends every event to a JSONL "session file" in tmpdir.
+ * - stays memory-only by default (no leaked tmpdir files).
  */
 
-import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import * as os from "node:os";
 import { EventChannel, type SubagentBackend, type SubagentSession } from "../src/backend.ts";
-import type { BackendName, QueuedMessage, SpawnTask, SubagentEvent, SubagentMeta } from "../src/domain.ts";
+import type { QueuedMessage, SpawnTask, SubagentEvent, SubagentMeta } from "../src/domain.ts";
 import { SendError } from "../src/domain.ts";
 
 export interface StubProfile {
-  readonly backend: BackendName;
   readonly defaultModelLabel: string;
   readonly contextWindow: number;
   readonly toolName: string;
@@ -32,13 +30,6 @@ let sessionCounter = 0;
 
 export function makeStubBackend(profile: StubProfile): SubagentBackend {
   return {
-    name: profile.backend,
-    capabilities: {
-      steering: true,
-      modelSelection: true,
-      reasoningEffort: true,
-    },
-    available: async () => true,
     spawn: (task) => makeStubSession(profile, task),
   };
 }
@@ -75,12 +66,11 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 async function makeStubSession(profile: StubProfile, task: SpawnTask): Promise<SubagentSession> {
-  const sessionId = `stub-${profile.backend}-${++sessionCounter}`;
+  const sessionId = `stub-pi-${++sessionCounter}`;
   const sessionFile = path.join(STUB_DIR, `${sessionId}.jsonl`);
 
   const state = {
     meta: {
-      backend: profile.backend,
       origin: task.origin,
       modelLabel: task.model ?? profile.defaultModelLabel,
       contextWindow: profile.contextWindow,
@@ -96,11 +86,6 @@ async function makeStubSession(profile: StubProfile, task: SpawnTask): Promise<S
 
   const events = new EventChannel<SubagentEvent>();
   const emit = (event: SubagentEvent) => {
-    try {
-      fs.appendFileSync(sessionFile, `${JSON.stringify(event)}\n`);
-    } catch {
-      // The fake session file is best-effort.
-    }
     if (event._tag === "MetaChanged") {
       state.meta = { ...state.meta, ...event.meta };
     }
@@ -148,15 +133,15 @@ async function makeStubSession(profile: StubProfile, task: SpawnTask): Promise<S
         _tag: "RunSettled",
         outcome: {
           _tag: "Failed",
-          errorText: `[stub:${profile.backend}] task failed as requested by FAIL: prefix`,
+          errorText: `[stub:pi] task failed as requested by FAIL: prefix`,
         },
       });
       return;
     }
 
     const finalText =
-      `[stub:${profile.backend}] completed: ${firstLine(userText).slice(0, 200)}\n\n` +
-      `This is a stubbed ${profile.backend} subagent turn ${turn + 1}. ` +
+      `[stub:pi] completed: ${firstLine(userText).slice(0, 200)}\n\n` +
+      `This is a stubbed pi subagent turn ${turn + 1}. ` +
       `The real backend integration will replace this scripted output.`;
     for (const delta of chunked(finalText, 24)) {
       emit({ _tag: "AssistantDelta", kind: "text", delta });
@@ -225,11 +210,6 @@ async function makeStubSession(profile: StubProfile, task: SpawnTask): Promise<S
     drain();
   };
 
-  try {
-    fs.mkdirSync(STUB_DIR, { recursive: true });
-  } catch {
-    // Best-effort.
-  }
   emit({ _tag: "MetaChanged", meta: state.meta });
   await submit(task.prompt);
 

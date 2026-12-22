@@ -1,28 +1,36 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as path from "node:path";
 import {
   DefaultResourceLoader,
   getAgentDir,
   ProjectTrustStore,
   SettingsManager,
-  type AgentSession,
   type InlineExtension,
   type SessionShutdownEvent,
 } from "@earendil-works/pi-coding-agent";
 
 const CHILD_SHUTDOWN_TIMEOUT_MS = 5_000;
+const CHILD_LOAD_KEY = Symbol.for("pi-power-pack.subagents.childLoad");
+const childLoadStorage = ((globalThis as Record<symbol, unknown>)[CHILD_LOAD_KEY] ??=
+  new AsyncLocalStorage<boolean>()) as AsyncLocalStorage<boolean>;
+
+/** True while `createChildResources` is loading extensions for an in-process child session. */
+export function isChildResourceLoad(): boolean {
+  return childLoadStorage.getStore() === true;
+}
 
 /** Tools that headless children must not receive. Everything else stays enabled. */
 export const CHILD_EXCLUDED_TOOL_NAMES = [
-  "spawn_agent",
-  "wait_agent",
-  "close_agent",
-  "check_agent",
-  "list_agents",
-  "list_agent_profiles",
-  "send_message",
-  "apply_agent_changes",
+  "spawn_subagent",
+  "wait_subagent",
+  "close_subagent",
+  "check_subagent",
+  "list_subagents",
+  "list_subagent_profiles",
+  "send_subagent_message",
+  "apply_subagent_changes",
   "task",
-  "reply_question",
+  "reply_subagent_question",
   "ask_user",
   // Goals belong to the main session; a child's own session has none of its goal state.
   "create_goal",
@@ -30,11 +38,6 @@ export const CHILD_EXCLUDED_TOOL_NAMES = [
   "update_goal_progress",
   "update_goal",
 ] as const;
-
-/** Fresh SDK options avoid turning the denylist into an accidental allowlist. */
-export function childToolPolicy() {
-  return { excludeTools: [...CHILD_EXCLUDED_TOOL_NAMES] };
-}
 
 export interface ChildResourceOptions {
   cwd: string;
@@ -65,7 +68,7 @@ export async function createChildResources(options: ChildResourceOptions) {
     noContextFiles: options.noContextFiles,
     noExtensions: options.noExtensions,
   });
-  await loader.reload();
+  await childLoadStorage.run(true, () => loader.reload());
   return { loader, settingsManager };
 }
 
@@ -91,11 +94,6 @@ export function resolveStandaloneChildProjectTrust(options: {
   }
 }
 
-/** Start child extension session hooks/resources in headless print mode. */
-export async function bindChildSessionExtensions(session: Pick<AgentSession, "bindExtensions">) {
-  await session.bindExtensions({ mode: "print" });
-}
-
 interface ChildExtensionRunner {
   hasHandlers(eventType: string): boolean;
   emit(event: SessionShutdownEvent): Promise<unknown>;
@@ -108,7 +106,7 @@ export interface DisposableChildSession {
 
 const childShutdowns = new WeakMap<object, Promise<void>>();
 
-function waitBounded(operation: Promise<unknown>, timeoutMs: number) {
+export function waitBounded(operation: Promise<unknown>, timeoutMs: number) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, timeoutMs);

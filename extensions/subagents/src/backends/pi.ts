@@ -1,17 +1,17 @@
 /**
  * pi backend — real implementation over the pi SDK.
  *
- * Each subagent is an in-process `AgentSession` (a port of v1
- * subagents/manager.ts + shared/child-session.ts):
+ * Each subagent is an in-process `AgentSession`:
  * - real session files visible in /resume, child resources loaded per-cwd
- *   with trust gating, and the child tool denylist;
+ *   with trust gating, Pi built-ins (codemode, tool search, MCP), and the
+ *   child tool denylist;
  * - `session.subscribe()` events translated to normalized SubagentEvents;
- * - send() steers a streaming run or starts a fresh prompt() when idle;
- * - interrupt clears the queue and aborts; closing the session scope emits
- *   the child session_shutdown hook and disposes the session.
+ * - send() steers a starting or streaming run, or starts a fresh prompt() when idle;
+ * - interrupt clears the queue and aborts; closing the session emits the child
+ *   session_shutdown hook and disposes the session.
  */
 
-import type { AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message, Model, ToolResultMessage, Usage } from "@earendil-works/pi-ai";
 import type {
   AgentSession,
   AgentSessionEvent,
@@ -19,23 +19,30 @@ import type {
   ModelRegistry,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+  createAgentSession,
+  createCodemodeExtension,
+  createMcpExtension,
+  createToolSearchExtension,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { EventChannel, type SubagentBackend, type SubagentSession } from "../backend.ts";
-import type { SpawnTask, SubagentEvent, SubagentMeta, TranscriptPart } from "../domain.ts";
+import type { SpawnTask, SubagentEvent, SubagentMeta, SubagentUsageRecord, TranscriptPart } from "../domain.ts";
 import { SendError, SpawnError } from "../domain.ts";
 import {
   CHILD_EXCLUDED_TOOL_NAMES,
   createChildResources,
   shutdownAndDisposeChildSession,
-} from "../../../shared/child-session.ts";
+  waitBounded,
+} from "../child-session.ts";
 import { createToolCallTimeoutGuard } from "../tool-call-timeout.ts";
 import { hideFusionSkill, installFusionReview } from "../fusion.ts";
 import { makeProcessSession } from "./pi-process.ts";
 
 const CHILD_SHUTDOWN_TIMEOUT_MS = 5_000;
 
-function capabilityExclusions(capability: SpawnTask["capability"]): string[] {
+export function capabilityExclusions(capability: SpawnTask["capability"]): string[] {
   switch (capability) {
     case "read-only":
       return ["bash", "edit", "write"];
@@ -62,15 +69,14 @@ const READ_CAPABILITY_TOOLS = new Set([
   "ask_video",
   "ask_audio",
   "task_list",
-  "read_terminal",
-  "list_terminals",
+  "bg_read_terminal",
+  "bg_list_terminals",
   "message_parent",
   "ask_parent",
   "list_peers",
   "message_peer",
-  // Pi built-ins that process-runtime children load. Each tool a codemode
-  // script calls passes the same tool_call check, and tool_search only finds
-  // tools, so neither can widen a child's capability.
+  // Pi built-ins loaded in child sessions. In-process read-only disables
+  // codemode `models` helpers, and each tool a script calls passes tool_call.
   "codemode",
   "tool_search",
 ]);
@@ -78,11 +84,11 @@ const READ_CAPABILITY_TOOLS = new Set([
 const WRITE_CAPABILITY_TOOLS = new Set(["write", "edit"]);
 const EXECUTE_CAPABILITY_TOOLS = new Set([
   "bash",
-  "start_terminal",
-  "read_terminal",
-  "write_terminal",
-  "list_terminals",
-  "stop_terminal",
+  "bg_start_terminal",
+  "bg_read_terminal",
+  "bg_write_terminal",
+  "bg_list_terminals",
+  "bg_stop_terminal",
 ]);
 
 /** Restrictive modes fail closed when a newly registered extension tool has no classification. */
@@ -247,24 +253,6 @@ export function resolvePiModel(
   throw new Error(`Unknown model "${hint}".`);
 }
 
-function waitBounded(operation: Promise<unknown>, timeoutMs: number) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, timeoutMs);
-  });
-  return Promise.race([
-    operation.then(
-      () => undefined,
-      () => undefined,
-    ),
-    timeout,
-  ])
-    .catch(() => {})
-    .finally(() => {
-      if (timer) clearTimeout(timer);
-    });
-}
-
 // --- Event translation ----------------------------------------------------------
 
 function messageRole(msg: unknown): Message["role"] | undefined {
@@ -418,49 +406,53 @@ export function translateSessionEvent(
   }
 }
 
-/** A run's assistant usage summed per model, so the parent can record it with pi.appendUsage(). */
-export function usageSinceRun(
-  messages: ReadonlyArray<unknown>,
-  fromIndex: number,
-): import("../domain.ts").SubagentUsageRecord[] {
-  const byModel = new Map<string, import("../domain.ts").SubagentUsageRecord>();
+function addUsage(byModel: Map<string, SubagentUsageRecord>, provider: string, model: string, usage: Usage) {
+  const key = `${provider}/${model}`;
+  const total = byModel.get(key)?.usage;
+  byModel.set(key, {
+    provider,
+    model,
+    usage: total
+      ? {
+          input: total.input + usage.input,
+          output: total.output + usage.output,
+          cacheRead: total.cacheRead + usage.cacheRead,
+          cacheWrite: total.cacheWrite + usage.cacheWrite,
+          ...(total.cacheWrite1h != null || usage.cacheWrite1h != null
+            ? { cacheWrite1h: (total.cacheWrite1h ?? 0) + (usage.cacheWrite1h ?? 0) }
+            : {}),
+          ...(total.reasoning != null || usage.reasoning != null
+            ? { reasoning: (total.reasoning ?? 0) + (usage.reasoning ?? 0) }
+            : {}),
+          ...(total.imageOutput != null || usage.imageOutput != null
+            ? { imageOutput: (total.imageOutput ?? 0) + (usage.imageOutput ?? 0) }
+            : {}),
+          totalTokens: total.totalTokens + usage.totalTokens,
+          cost: {
+            input: total.cost.input + usage.cost.input,
+            output: total.cost.output + usage.cost.output,
+            cacheRead: total.cost.cacheRead + usage.cost.cacheRead,
+            cacheWrite: total.cost.cacheWrite + usage.cost.cacheWrite,
+            total: total.cost.total + usage.cost.total,
+          },
+        }
+      : { ...usage, cost: { ...usage.cost } },
+  });
+}
+
+/** A run's assistant and tool-result usage summed per model, for pi.appendUsage(). */
+export function usageSinceRun(messages: ReadonlyArray<unknown>, fromIndex: number): SubagentUsageRecord[] {
+  const byModel = new Map<string, SubagentUsageRecord>();
   for (let i = Math.max(0, fromIndex); i < messages.length; i++) {
     const msg = messages[i];
-    if (messageRole(msg) !== "assistant") continue;
-    const assistant = msg as AssistantMessage;
-    const usage = assistant.usage;
-    if (!usage) continue;
-    const key = `${assistant.provider}/${assistant.model}`;
-    const total = byModel.get(key)?.usage;
-    byModel.set(key, {
-      provider: assistant.provider,
-      model: assistant.model,
-      usage: total
-        ? {
-            input: total.input + usage.input,
-            output: total.output + usage.output,
-            cacheRead: total.cacheRead + usage.cacheRead,
-            cacheWrite: total.cacheWrite + usage.cacheWrite,
-            ...(total.cacheWrite1h != null || usage.cacheWrite1h != null
-              ? { cacheWrite1h: (total.cacheWrite1h ?? 0) + (usage.cacheWrite1h ?? 0) }
-              : {}),
-            ...(total.reasoning != null || usage.reasoning != null
-              ? { reasoning: (total.reasoning ?? 0) + (usage.reasoning ?? 0) }
-              : {}),
-            ...(total.imageOutput != null || usage.imageOutput != null
-              ? { imageOutput: (total.imageOutput ?? 0) + (usage.imageOutput ?? 0) }
-              : {}),
-            totalTokens: total.totalTokens + usage.totalTokens,
-            cost: {
-              input: total.cost.input + usage.cost.input,
-              output: total.cost.output + usage.cost.output,
-              cacheRead: total.cost.cacheRead + usage.cost.cacheRead,
-              cacheWrite: total.cost.cacheWrite + usage.cost.cacheWrite,
-              total: total.cost.total + usage.cost.total,
-            },
-          }
-        : { ...usage, cost: { ...usage.cost } },
-    });
+    const role = messageRole(msg);
+    if (role === "assistant") {
+      const assistant = msg as AssistantMessage;
+      if (assistant.usage) addUsage(byModel, assistant.provider, assistant.model, assistant.usage);
+    } else if (role === "toolResult") {
+      const toolResult = msg as ToolResultMessage;
+      if (toolResult.usage) addUsage(byModel, "tool", toolResult.toolName || "tool", toolResult.usage);
+    }
   }
   // A run that produced no tokens leaves no ledger noise.
   return [...byModel.values()].filter((record) => record.usage.totalTokens > 0);
@@ -476,15 +468,20 @@ export function settledOutcome(
   const usage = usageRecords.length ? { usageRecords } : {};
   const last = lastAssistantMessage(messages, fromIndex);
   const partialText = finalOutput(messages, fromIndex) || undefined;
+  // Explicit run errors (such as ToolCallTimeoutError) take precedence over aborted stopReason.
+  if (runError !== undefined) return { _tag: "Failed", errorText: boundedError(runError), partialText, ...usage };
   if (last?.stopReason === "aborted") return { _tag: "Interrupted", partialText, ...usage };
-  const errorText = runError ?? (last?.stopReason === "error" ? (last.errorMessage ?? "Run failed") : undefined);
-  if (errorText !== undefined) return { _tag: "Failed", errorText: boundedError(errorText), partialText, ...usage };
+  if (last?.stopReason === "error") {
+    return { _tag: "Failed", errorText: boundedError(last.errorMessage ?? "Run failed"), partialText, ...usage };
+  }
   return { _tag: "Completed", finalText: finalOutput(messages, fromIndex), ...usage };
 }
 
 export function boundedError(error: unknown) {
   return (error instanceof Error ? error.message : String(error)).slice(0, 4096);
 }
+
+type RunState = "idle" | "starting" | "streaming" | "closed";
 
 async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
   const registry = task.parent.modelRegistry;
@@ -505,10 +502,19 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
 
   let session: AgentSession;
   try {
+    const builtinFactories: ExtensionFactory[] =
+      task.childOptions?.extensions === false
+        ? []
+        : [
+            createCodemodeExtension({ models: task.capability !== "read-only" }),
+            createToolSearchExtension(),
+            createMcpExtension(),
+          ];
     const { loader, settingsManager } = await createChildResources({
       cwd: task.cwd,
       projectTrusted: task.parent.projectTrusted,
       extensionFactories: [
+        ...builtinFactories,
         capabilityGuardExtension(task.capability, task.childOptions?.tools),
         hideFusionSkill,
         (pi) => {
@@ -555,7 +561,7 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
   }
 
   const state = {
-    closed: false,
+    runState: "idle" as RunState,
     /** prompt() rejection for the active run; folded into RunSettled. */
     runError: undefined as string | undefined,
     /** One terminal event per run: lifecycle, prompt-rejection, and abort
@@ -588,7 +594,6 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
   const currentMeta = (): SubagentMeta => {
     const m = activeModel();
     return {
-      backend: "pi",
       origin: task.origin,
       modelLabel: m ? `${m.provider}/${m.id}` : undefined,
       contextWindow: m?.contextWindow,
@@ -599,7 +604,6 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
       capability: task.capability,
       isolation: task.isolation,
       worktree: task.worktree,
-      concurrencyGroup: task.concurrencyGroup,
       resumedFrom: task.resumeSession?.getSessionFile(),
     };
   };
@@ -616,16 +620,18 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
   const settle = () => {
     if (state.settled) return;
     state.settled = true;
+    if (state.runState !== "closed") state.runState = "idle";
     emit({ _tag: "RunSettled", outcome: settledOutcome(session.messages, state.runStartIndex, state.runError) });
   };
 
   const handleEvent = (event: AgentSessionEvent) => {
-    if (state.closed) return;
+    if (state.runState === "closed") return;
     switch (event.type) {
       case "agent_start":
         // Extensions may register tools between runs; guard new ones too.
         restrictActiveTools(session, task.capability, task.childOptions?.tools);
         toolTimeout.apply(session);
+        state.runState = "streaming";
         state.settled = false;
         emit({ _tag: "RunStarted" });
         break;
@@ -654,7 +660,7 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
   const dispose = () => {
     if (disposal) return disposal;
     disposal = (async () => {
-      state.closed = true;
+      state.runState = "closed";
       unsubscribe();
       try {
         session.clearQueue();
@@ -670,16 +676,28 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
 
   /** Start a fresh run: fire-and-forget, errors -> events. */
   const startRun = (text: string) => {
+    state.runState = "starting";
     state.runError = undefined;
     state.settled = false;
     state.runStartIndex = session.messages.length;
     emit({ _tag: "RunStarted" });
-    void session.prompt(text).catch((error) => {
-      state.runError = boundedError(error);
-      // Preflight failures may never start the agent lifecycle, so no
-      // agent_settled will arrive for them.
-      if (!session.isStreaming) settle();
-    });
+    void session
+      .prompt(text, {
+        preflightResult: (disposition) => {
+          if (disposition === "handled" && !session.isStreaming) settle();
+        },
+      })
+      .then(
+        () => {
+          if (state.runState !== "closed" && !session.isStreaming && !state.settled) settle();
+        },
+        (error) => {
+          state.runError = boundedError(error);
+          // Preflight failures may never start the agent lifecycle, so no
+          // agent_settled will arrive for them.
+          if (!session.isStreaming) settle();
+        },
+      );
   };
 
   // Session naming is best-effort.
@@ -696,10 +714,10 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
     meta: currentMeta,
     subscribe: (listener, onEnd) => events.subscribe(listener, onEnd),
     send: async (text) => {
-      if (state.closed) {
+      if (state.runState === "closed") {
         throw new SendError({ message: "Subagent session is closed." });
       }
-      if (session.isStreaming) {
+      if (state.runState === "starting" || state.runState === "streaming" || session.isStreaming) {
         try {
           await session.steer(text);
         } catch (error) {
@@ -710,7 +728,8 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
       startRun(text);
     },
     interrupt: async () => {
-      if (state.closed) return;
+      const isClosed = () => state.runState === "closed";
+      if (isClosed()) return;
       try {
         session.clearQueue();
       } catch {
@@ -718,10 +737,11 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
       }
       await session.abort().catch(() => undefined);
       // Only resolve once streaming has actually stopped.
-      while (!state.closed && session.isStreaming) {
+      while (!isClosed() && session.isStreaming) {
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
-      if (!state.closed && !state.settled) {
+      if (!isClosed() && !state.settled) {
+        state.runState = "idle";
         state.settled = true;
         emit({ _tag: "RunSettled", outcome: { _tag: "Interrupted" } });
       }
@@ -731,9 +751,6 @@ async function makePiSession(task: SpawnTask): Promise<SubagentSession> {
 }
 
 export const piBackend: SubagentBackend = {
-  name: "pi",
-  capabilities: { steering: true, modelSelection: true, reasoningEffort: true },
-  available: async () => true,
   // Profiles choose the runtime; "process" runs the child as its own Pi process.
   spawn: (task) => (task.childOptions?.runtime === "process" ? makeProcessSession(task) : makePiSession(task)),
 };

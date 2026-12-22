@@ -19,16 +19,19 @@ function sanitizeMessage(message: unknown): Message | undefined {
   const role = (message as { role?: unknown }).role;
   if (role === "user") {
     const user = message as UserMessage;
-    return {
-      ...user,
-      content: Array.isArray(user.content)
-        ? user.content.filter((part) => part.type === "text" || part.type === "image")
-        : user.content,
-    };
+    if (typeof user.content === "string") {
+      return user.content.trim() ? user : undefined;
+    }
+    if (!Array.isArray(user.content)) return undefined;
+    const content = user.content.filter(
+      (part) => part.type === "image" || (part.type === "text" && part.text.trim().length > 0),
+    );
+    if (content.length === 0) return undefined;
+    return { ...user, content };
   }
   if (role === "assistant") {
     const assistant = message as AssistantMessage;
-    const content = assistant.content.filter((part) => part.type === "text");
+    const content = assistant.content.filter((part) => part.type === "text" && part.text.trim().length > 0);
     if (content.length === 0) return undefined;
     return { ...assistant, content, stopReason: "stop", errorMessage: undefined };
   }
@@ -43,17 +46,20 @@ function sanitizeMessage(message: unknown): Message | undefined {
 export function forkConversation(messages: readonly unknown[], mode: ForkTurns): Message[] {
   if (mode === "none") return [];
   const sanitized = messages.map(sanitizeMessage).filter((message): message is Message => !!message);
-  if (mode === "all") return sanitized;
+  const firstUser = sanitized.findIndex((message) => message.role === "user");
+  if (firstUser < 0) return [];
+  const trimmed = firstUser > 0 ? sanitized.slice(firstUser) : sanitized;
+  if (mode === "all") return trimmed;
 
   let usersSeen = 0;
-  let start = sanitized.length;
-  for (let index = sanitized.length - 1; index >= 0; index--) {
-    if (sanitized[index]?.role !== "user") continue;
+  let start = trimmed.length;
+  for (let index = trimmed.length - 1; index >= 0; index--) {
+    if (trimmed[index]?.role !== "user") continue;
     usersSeen++;
     start = index;
     if (usersSeen >= mode) break;
   }
-  return sanitized.slice(start);
+  return trimmed.slice(start);
 }
 
 export function buildTaskPrompt(message: string, instructions: string, persona?: string, resumed?: SessionManager) {

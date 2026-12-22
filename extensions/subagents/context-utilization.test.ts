@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { contextPercent, formatContextUtilization } from "./context-utilization.ts";
+import { contextPercent, formatContextUtilization } from "./src/context-utilization.ts";
 
 test("formats current context occupancy against model capacity", () => {
   assert.equal(formatContextUtilization({ tokens: 26_040, contextWindow: 372_000 }), "7%/372k");

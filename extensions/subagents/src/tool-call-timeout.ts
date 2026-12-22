@@ -75,12 +75,12 @@ export async function runWithToolCallTimeout<T>(
  * Tools named in `exempt` wait for a person rather than execute, so they keep
  * only cancellation.
  */
+const wrapped = new WeakSet<ToolDefinition>();
+
 export function createToolCallTimeoutGuard(
   timeoutMs = CHILD_TOOL_CALL_TIMEOUT_MS,
   exempt: ReadonlySet<string> = new Set(),
 ) {
-  const wrapped = new WeakSet<ToolDefinition>();
-
   const wrap = (definition: ToolDefinition) => {
     if (wrapped.has(definition)) return;
     wrapped.add(definition);

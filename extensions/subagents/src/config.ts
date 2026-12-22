@@ -94,6 +94,12 @@ const DEFAULT_CONFIG: SubagentConfig = {
   personas: {},
 };
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+
+function isSafeKey(name: string): boolean {
+  return name.trim().length > 0 && !FORBIDDEN_KEYS.has(name) && !(name in Object.prototype);
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
@@ -133,7 +139,11 @@ function parseProfile(value: unknown): AgentProfile | undefined {
   if (isolation) profile.isolation = isolation;
   const runtime = enumValue(value.runtime, RUNTIME_MODES);
   if (runtime) profile.runtime = runtime;
-  if (Array.isArray(value.tools) && value.tools.every((name) => typeof name === "string" && name.trim())) {
+  if (
+    Array.isArray(value.tools) &&
+    value.tools.length > 0 &&
+    value.tools.every((name) => typeof name === "string" && name.trim())
+  ) {
     profile.tools = value.tools.map((name) => (name as string).trim());
   }
   for (const key of ["skills", "contextFiles", "extensions"] as const) {
@@ -174,13 +184,18 @@ function mergeConfig(base: SubagentConfig, raw: Record<string, unknown> | undefi
   const profiles = { ...base.profiles };
   if (isRecord(raw.profiles)) {
     for (const [name, value] of Object.entries(raw.profiles)) {
+      if (!isSafeKey(name)) continue;
       const parsed = parseProfile(value);
-      if (parsed) profiles[name] = { ...profiles[name], ...parsed };
+      if (parsed) {
+        const existing = Object.hasOwn(profiles, name) ? profiles[name] : undefined;
+        profiles[name] = { ...existing, ...parsed };
+      }
     }
   }
   const personas = { ...base.personas };
   if (isRecord(raw.personas)) {
     for (const [name, value] of Object.entries(raw.personas)) {
+      if (!isSafeKey(name)) continue;
       const parsed = parsePersona(value);
       if (parsed) personas[name] = parsed;
     }
@@ -213,6 +228,7 @@ export function loadConfigDocument(scope: ConfigScope, cwd: string) {
 }
 
 function validateProfileDocument(name: string, value: unknown, persona: boolean) {
+  if (!isSafeKey(name)) throw new Error(`Invalid ${persona ? "persona" : "profile"} name "${name}".`);
   if (!isRecord(value)) throw new Error(`Invalid ${persona ? "persona" : "profile"} "${name}".`);
   if (value.description !== undefined && typeof value.description !== "string") {
     throw new Error(`${name}.description must be a string.`);
@@ -333,7 +349,10 @@ export function loadSubagentConfig(
   if (fusion && options.tiers) config.tiers = { ...config.tiers, ...options.tiers };
   if (fusion || !options.resumable) return config;
   const profiles = { ...config.profiles };
-  for (const [name, profile] of Object.entries(FUSION_PROFILES)) profiles[name] ??= profile;
+  for (const [name, profile] of Object.entries(FUSION_PROFILES)) {
+    if (Object.hasOwn(BUILTIN_PROFILES, name)) continue;
+    profiles[name] = Object.hasOwn(profiles, name) ? { ...profile, ...profiles[name] } : profile;
+  }
   return { ...config, profiles };
 }
 
@@ -357,12 +376,12 @@ export function resolveProfile(
   },
 ) {
   const agentType = options.agentType?.trim() || "general-purpose";
-  const profile = config.profiles[agentType];
+  const profile = Object.hasOwn(config.profiles, agentType) ? config.profiles[agentType] : undefined;
   if (!profile) {
     throw new Error(`Unknown agent_type "${agentType}". Available: ${Object.keys(config.profiles).join(", ")}.`);
   }
   const personaName = options.persona?.trim();
-  const persona = personaName ? config.personas[personaName] : undefined;
+  const persona = personaName && Object.hasOwn(config.personas, personaName) ? config.personas[personaName] : undefined;
   if (personaName && !persona) {
     throw new Error(
       `Unknown persona "${personaName}". Available: ${Object.keys(config.personas).join(", ") || "none"}.`,

@@ -106,7 +106,8 @@ function withCatalogLock<T>(operation: () => T): T {
     try {
       fs.mkdirSync(lock);
       acquired = true;
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
       try {
         if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.rmSync(lock, { recursive: true, force: true });
       } catch {
@@ -123,13 +124,20 @@ function withCatalogLock<T>(operation: () => T): T {
   }
 }
 
-export function upsertSubagentCatalog(record: ArchivedSubagent) {
+export function upsertSubagentCatalogBatch(records: ReadonlyArray<ArchivedSubagent>) {
+  if (records.length === 0) return;
   withCatalogLock(() => {
     const catalog = loadSubagentCatalog();
-    const existing = catalog.get(record.id);
-    if (!existing || existing.updatedAt <= record.updatedAt) catalog.set(record.id, record);
+    for (const record of records) {
+      const existing = catalog.get(record.id);
+      if (!existing || existing.updatedAt <= record.updatedAt) catalog.set(record.id, record);
+    }
     saveSubagentCatalog(catalog.values());
   });
+}
+
+export function upsertSubagentCatalog(record: ArchivedSubagent) {
+  upsertSubagentCatalogBatch([record]);
 }
 
 /** Ownership fields for a record this process is about to run. */

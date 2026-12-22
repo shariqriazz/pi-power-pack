@@ -7,30 +7,51 @@
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
-import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Model, ToolResultMessage } from "@earendil-works/pi-ai";
 import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { EventChannel, type SubagentSession } from "../backend.ts";
+import { CHILD_EXCLUDED_TOOL_NAMES } from "../child-session.ts";
 import type { SpawnTask, SubagentEvent, SubagentMeta } from "../domain.ts";
 import { SendError, SpawnError } from "../domain.ts";
 import { CHILD_TOOL_CALL_TIMEOUT_MS, ToolCallTimeoutError } from "../tool-call-timeout.ts";
 import {
-  BRIDGE_MARK,
+  bridgeMarkFor,
   CHILD_BRIDGE_ENV,
+  CHILD_BRIDGE_TOKEN_ENV,
   CHILD_CAPABILITY_ENV,
   CHILD_ENV,
   CHILD_TOOLS_ENV,
   CHILD_REVIEW_ENV,
   type BridgeRequest,
 } from "../child-bridge.ts";
-import { boundedError, resolvePiModel, settledOutcome, translateSessionEvent } from "./pi.ts";
+import {
+  boundedError,
+  capabilityExclusions,
+  childToolAllowed,
+  resolvePiModel,
+  settledOutcome,
+  translateSessionEvent,
+} from "./pi.ts";
 
 const STARTUP_TIMEOUT_MS = 60_000;
-const SHUTDOWN_TIMEOUT_MS = 5_000;
+const SHUTDOWN_TIMEOUT_MS = 2_000;
+const SIGTERM_GRACE_MS = 1_500;
+const TOOL_ABORT_GRACE_MS = 5_000;
 const STDERR_TAIL_CHARS = 4_000;
 const CHILD_BRIDGE_PATH = fileURLToPath(new URL("../child-bridge.ts", import.meta.url));
+
+export interface ProcessSessionOptions {
+  readonly spawnProcess?: typeof spawn;
+  readonly startupTimeoutMs?: number;
+  readonly shutdownTimeoutMs?: number;
+  readonly sigtermGraceMs?: number;
+  readonly toolTimeoutMs?: number;
+  readonly toolAbortGraceMs?: number;
+}
 
 /**
  * The command that starts this same Pi build. Under Node or Bun the entry
@@ -60,6 +81,12 @@ export function childArgs(task: SpawnTask, model: Model<any> | undefined, sessio
   const thinking = task.reasoningEffort ?? task.parent.inheritedThinkingLevel;
   if (thinking) args.push("--thinking", thinking);
   args.push(task.parent.projectTrusted ? "--approve" : "--no-approve");
+  const excludedTools = [
+    ...CHILD_EXCLUDED_TOOL_NAMES,
+    ...capabilityExclusions(task.capability),
+    ...(task.capability === "read-only" ? ["codemode"] : []),
+  ];
+  args.push("--exclude-tools", excludedTools.join(","));
   if (task.childOptions?.skills === false) args.push("--no-skills");
   if (task.childOptions?.contextFiles === false) args.push("--no-context-files");
   if (task.childOptions?.extensions === false) args.push("--no-extensions");
@@ -79,8 +106,41 @@ function prepareSessionFile(task: SpawnTask): string | undefined {
 }
 
 type RpcRecord = { type?: string; id?: string; [key: string]: any };
+type RunState = "idle" | "starting" | "streaming" | "closed";
 
-export async function makeProcessSession(task: SpawnTask): Promise<SubagentSession> {
+function summarizeMessage(message: unknown): unknown | undefined {
+  if (!message || typeof message !== "object") return undefined;
+  const role = (message as { role?: unknown }).role;
+  if (role === "assistant") {
+    const assistant = message as AssistantMessage;
+    return {
+      role: "assistant",
+      provider: assistant.provider,
+      model: assistant.model,
+      responseModel: assistant.responseModel,
+      stopReason: assistant.stopReason,
+      errorMessage: assistant.errorMessage,
+      usage: assistant.usage,
+      content: Array.isArray(assistant.content) ? assistant.content.filter((part) => part?.type === "text") : [],
+    };
+  }
+  if (role === "toolResult") {
+    const toolResult = message as ToolResultMessage;
+    if (toolResult.usage && toolResult.usage.totalTokens > 0) {
+      return {
+        role: "toolResult",
+        toolName: toolResult.toolName,
+        usage: toolResult.usage,
+      };
+    }
+  }
+  return undefined;
+}
+
+export async function makeProcessSession(
+  task: SpawnTask,
+  options: ProcessSessionOptions = {},
+): Promise<SubagentSession> {
   const registry = task.parent.modelRegistry;
   let model: Model<any> | undefined;
   let sessionFile: string | undefined;
@@ -91,6 +151,13 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
     throw new SpawnError({ message: boundedError(error) });
   }
 
+  const startupTimeoutMs = options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
+  const shutdownTimeoutMs = options.shutdownTimeoutMs ?? SHUTDOWN_TIMEOUT_MS;
+  const sigtermGraceMs = options.sigtermGraceMs ?? SIGTERM_GRACE_MS;
+  const toolTimeoutMs = options.toolTimeoutMs ?? CHILD_TOOL_CALL_TIMEOUT_MS;
+  const toolAbortGraceMs = options.toolAbortGraceMs ?? TOOL_ABORT_GRACE_MS;
+  const spawnProcess = options.spawnProcess ?? spawn;
+
   const events = new EventChannel<SubagentEvent>();
   const emit = (event: SubagentEvent) => {
     events.push(event);
@@ -98,14 +165,18 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
 
   // Aborted when the child exits or closes, so a question it asked does not stay pending forever.
   const lifetime = new AbortController();
+  const bridgeToken = randomBytes(16).toString("hex");
+  const expectedMark = bridgeMarkFor(bridgeToken);
+
   const state = {
-    closed: false,
+    runState: "idle" as RunState,
     exited: false,
-    streaming: false,
     settled: false,
     runError: undefined as string | undefined,
     runStartIndex: 0,
+    runController: new AbortController(),
     messages: [] as unknown[],
+    lastAssistant: undefined as AssistantMessage | undefined,
     sessionFile,
     sessionId: undefined as string | undefined,
     stderr: "",
@@ -114,7 +185,7 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
   const pending = new Map<string, { resolve: (data: unknown) => void; reject: (error: Error) => void }>();
 
   const command = piCommand();
-  const child: ChildProcess = spawn(command.file, [...command.args, ...childArgs(task, model, sessionFile)], {
+  const child: ChildProcess = spawnProcess(command.file, [...command.args, ...childArgs(task, model, sessionFile)], {
     cwd: task.cwd,
     env: {
       ...process.env,
@@ -124,7 +195,7 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
       [CHILD_CAPABILITY_ENV]: task.capability,
       [CHILD_REVIEW_ENV]: String(task.fusionReviewTurns ?? 0),
       ...(task.childOptions?.tools ? { [CHILD_TOOLS_ENV]: JSON.stringify(task.childOptions.tools) } : {}),
-      ...(task.parent.bridge ? { [CHILD_BRIDGE_ENV]: "1" } : {}),
+      ...(task.parent.bridge ? { [CHILD_BRIDGE_ENV]: "1", [CHILD_BRIDGE_TOKEN_ENV]: bridgeToken } : {}),
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -159,21 +230,19 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
   const settle = () => {
     if (state.settled) return;
     state.settled = true;
+    if (state.runState !== "closed") state.runState = "idle";
+    state.runController.abort();
     emit({ _tag: "RunSettled", outcome: settledOutcome(state.messages, state.runStartIndex, state.runError) });
   };
 
   const resolvedActiveModel = (): Model<any> | undefined => {
-    const last = [...state.messages]
-      .reverse()
-      .find((message) => (message as { role?: string })?.role === "assistant") as AssistantMessage | undefined;
+    const last = state.lastAssistant;
     if (!last) return model;
     return registry?.find(last.provider, last.responseModel ?? last.model) ?? model;
   };
 
   const currentMeta = (): SubagentMeta => {
-    const last = [...state.messages]
-      .reverse()
-      .find((message) => (message as { role?: string })?.role === "assistant") as AssistantMessage | undefined;
+    const last = state.lastAssistant;
     const active = resolvedActiveModel();
     const label = active
       ? `${active.provider}/${active.id}`
@@ -181,7 +250,6 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
         ? `${last.provider}/${last.responseModel ?? last.model}`
         : undefined;
     return {
-      backend: "pi",
       origin: task.origin,
       modelLabel: label,
       contextWindow: active?.contextWindow,
@@ -192,9 +260,22 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
       capability: task.capability,
       isolation: task.isolation,
       worktree: task.worktree,
-      concurrencyGroup: task.concurrencyGroup,
       resumedFrom: task.resumeSession?.getSessionFile(),
     };
+  };
+
+  const bridgeActionAllowed = (kind: BridgeRequest["kind"]): boolean => {
+    const allowlist = task.childOptions?.tools;
+    switch (kind) {
+      case "notify":
+        return childToolAllowed("message_parent", task.capability, allowlist);
+      case "ask":
+        return childToolAllowed("ask_parent", task.capability, allowlist) || Boolean(task.fusionReviewTurns);
+      case "peers":
+        return childToolAllowed("list_peers", task.capability, allowlist);
+      case "peer":
+        return childToolAllowed("message_peer", task.capability, allowlist);
+    }
   };
 
   // Answer bridge dialogs; dismiss every other dialog, since no person is watching the child.
@@ -206,13 +287,18 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
         // The child exited; nothing is waiting for the answer.
       }
     };
-    const marked = (text: unknown) =>
-      typeof text === "string" && text.startsWith(BRIDGE_MARK)
-        ? (JSON.parse(text.slice(BRIDGE_MARK.length)) as BridgeRequest)
-        : undefined;
+    const marked = (text: unknown): BridgeRequest | undefined => {
+      if (typeof text !== "string" || !text.startsWith(expectedMark)) return undefined;
+      try {
+        const parsed = JSON.parse(text.slice(expectedMark.length));
+        return parsed && typeof parsed === "object" ? (parsed as BridgeRequest) : undefined;
+      } catch {
+        return undefined;
+      }
+    };
     if (record.method === "notify") {
       const body = marked(record.message);
-      if (body?.kind === "notify") task.parent.bridge?.notify(body.message);
+      if (body?.kind === "notify" && bridgeActionAllowed("notify")) task.parent.bridge?.notify(body.message);
       return;
     }
     if (!["select", "confirm", "input", "editor"].includes(record.method)) return;
@@ -221,13 +307,21 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
     if (!body || !bridge) return reply({ cancelled: true });
     const respond = (payload: { ok: true; value: string } | { ok: false; error: string }) =>
       reply({ value: JSON.stringify(payload) });
+    if (!bridgeActionAllowed(body.kind)) {
+      return respond({ ok: false, error: `Bridge action "${body.kind}" is not permitted for this subagent.` });
+    }
     try {
-      if (body.kind === "ask") respond({ ok: true, value: await bridge.ask(body.question, lifetime.signal) });
-      else if (body.kind === "peers") respond({ ok: true, value: JSON.stringify(bridge.listPeers()) });
-      else if (body.kind === "peer") {
+      if (body.kind === "ask") {
+        const askSignal = AbortSignal.any([lifetime.signal, state.runController.signal]);
+        respond({ ok: true, value: await bridge.ask(body.question, askSignal) });
+      } else if (body.kind === "peers") {
+        respond({ ok: true, value: JSON.stringify(bridge.listPeers()) });
+      } else if (body.kind === "peer") {
         await bridge.messagePeer(body.id, body.message);
         respond({ ok: true, value: "ok" });
-      } else reply({ cancelled: true });
+      } else {
+        reply({ cancelled: true });
+      }
     } catch (error) {
       respond({ ok: false, error: boundedError(error) });
     }
@@ -235,9 +329,45 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
 
   // Match the in-process 3-minute per-tool timeout guard (ask_parent waits on a person).
   const toolTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const abortGraceTimers = new Set<ReturnType<typeof setTimeout>>();
   const clearToolTimers = () => {
     for (const timer of toolTimers.values()) clearTimeout(timer);
     toolTimers.clear();
+    for (const timer of abortGraceTimers) clearTimeout(timer);
+    abortGraceTimers.clear();
+  };
+
+  let disposal: Promise<void> | undefined;
+  const dispose = () => {
+    if (disposal) return disposal;
+    disposal = (async () => {
+      state.runState = "closed";
+      clearToolTimers();
+      state.runController.abort();
+      lifetime.abort();
+      // Closing stdin asks Pi for an orderly shutdown; escalate strictly under STOP_TIMEOUT_MS.
+      child.stdin?.end();
+      const waitExitOr = (ms: number) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        return Promise.race([
+          exited,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, ms);
+          }),
+        ]).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
+      };
+      await waitExitOr(shutdownTimeoutMs);
+      if (!state.exited) {
+        child.kill("SIGTERM");
+        await waitExitOr(sigtermGraceMs);
+        if (!state.exited) child.kill("SIGKILL");
+      }
+      failAll(new Error("Subagent session is closed."));
+      events.end();
+    })();
+    return disposal;
   };
 
   const handleRecord = (record: RpcRecord) => {
@@ -250,14 +380,14 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
       return;
     }
     if (record.type === "extension_ui_request") {
-      void answerUi(record);
+      void answerUi(record).catch(() => undefined);
       return;
     }
-    if (state.closed) return;
+    if (state.runState === "closed") return;
     switch (record.type) {
       case "agent_start":
         clearToolTimers();
-        state.streaming = true;
+        state.runState = "streaming";
         state.settled = false;
         emit({ _tag: "RunStarted" });
         break;
@@ -269,10 +399,18 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
           if (existing) clearTimeout(existing);
           const timer = setTimeout(() => {
             toolTimers.delete(toolId);
-            if (state.closed || state.exited || state.settled) return;
-            state.runError ??= new ToolCallTimeoutError(toolName, CHILD_TOOL_CALL_TIMEOUT_MS).message;
+            if (state.runState === "closed" || state.exited || state.settled) return;
+            state.runError ??= new ToolCallTimeoutError(toolName, toolTimeoutMs).message;
             void request({ type: "abort" }).catch(() => undefined);
-          }, CHILD_TOOL_CALL_TIMEOUT_MS);
+            const grace = setTimeout(() => {
+              abortGraceTimers.delete(grace);
+              if (state.runState === "closed" || state.exited || state.settled) return;
+              settle();
+              void dispose();
+            }, toolAbortGraceMs);
+            grace.unref?.();
+            abortGraceTimers.add(grace);
+          }, toolTimeoutMs);
           timer.unref?.();
           toolTimers.set(toolId, timer);
         }
@@ -289,22 +427,35 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
         translateSessionEvent(record as { type: string }, emit);
         break;
       }
-      case "message_end":
-        state.messages.push(record.message);
+      case "message_end": {
+        const summary = summarizeMessage(record.message);
+        if (summary) {
+          state.messages.push(summary);
+          if ((summary as { role?: string }).role === "assistant") {
+            state.lastAssistant = summary as AssistantMessage;
+          }
+        }
         translateSessionEvent(record as { type: string }, emit);
         if ((record.message as { role?: string })?.role === "assistant") {
-          const usage = (record.message as AssistantMessage).usage;
-          emit({
-            _tag: "UsageChanged",
-            tokens: usage?.totalTokens,
-            contextWindow: resolvedActiveModel()?.contextWindow,
-          });
+          const assistant = record.message as AssistantMessage;
+          if (
+            assistant.stopReason !== "error" &&
+            assistant.stopReason !== "aborted" &&
+            assistant.usage &&
+            assistant.usage.totalTokens > 0
+          ) {
+            emit({
+              _tag: "UsageChanged",
+              tokens: assistant.usage.totalTokens,
+              contextWindow: resolvedActiveModel()?.contextWindow,
+            });
+          }
           emit({ _tag: "MetaChanged", meta: currentMeta() });
         }
         break;
+      }
       case "agent_settled":
         clearToolTimers();
-        state.streaming = false;
         settle();
         break;
       default:
@@ -317,6 +468,15 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
   const decoder = new StringDecoder("utf8");
   let buffer = "";
   let searchOffset = 0;
+  const processLine = (raw: string) => {
+    const line = raw.replace(/\r$/, "");
+    if (!line.trim()) return;
+    try {
+      handleRecord(JSON.parse(line) as RpcRecord);
+    } catch {
+      // Ignore a malformed record rather than losing the session.
+    }
+  };
   child.stdout!.on("data", (chunk: Buffer) => {
     const piece = decoder.write(chunk);
     if (!piece) return;
@@ -325,81 +485,66 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
     let lineStart = 0;
     let newline = buffer.indexOf("\n", Math.max(searchOffset, startOffset));
     while (newline >= 0) {
-      const line = buffer.slice(lineStart, newline).replace(/\r$/, "");
+      processLine(buffer.slice(lineStart, newline));
       lineStart = newline + 1;
-      if (line.trim()) {
-        try {
-          handleRecord(JSON.parse(line) as RpcRecord);
-        } catch {
-          // Ignore a malformed record rather than losing the session.
-        }
-      }
       newline = buffer.indexOf("\n", lineStart);
     }
     if (lineStart > 0) buffer = buffer.slice(lineStart);
     searchOffset = buffer.length;
   });
+  child.stdout!.on("end", () => {
+    const tail = decoder.end();
+    if (tail) buffer += tail;
+    if (buffer) {
+      for (const line of buffer.split("\n")) processLine(line);
+      buffer = "";
+      searchOffset = 0;
+    }
+  });
   child.stderr!.on("data", (chunk: Buffer) => {
     state.stderr = (state.stderr + chunk.toString("utf8")).slice(-STDERR_TAIL_CHARS);
   });
   const exited = new Promise<void>((resolve) => {
-    const onExit = () => {
+    const onClose = () => {
       if (state.exited) return;
       state.exited = true;
       clearToolTimers();
+      state.runController.abort();
       lifetime.abort();
       failAll(exitError());
-      if (!state.closed && !state.settled) {
+      if (state.runState !== "closed" && !state.settled) {
         state.runError ??= exitError().message;
-        state.streaming = false;
         settle();
       }
+      events.end();
       resolve();
     };
-    child.once("exit", onExit);
+    child.once("close", onClose);
     child.once("error", (error) => {
       state.stderr += `\n${error.message}`;
-      onExit();
+      onClose();
     });
   });
 
-  let disposal: Promise<void> | undefined;
-  const dispose = () => {
-    if (disposal) return disposal;
-    disposal = (async () => {
-      state.closed = true;
-      clearToolTimers();
-      lifetime.abort();
-      // Closing stdin asks Pi for an orderly shutdown; escalate if it lingers.
-      child.stdin?.end();
-      const timeout = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms).unref?.());
-      await Promise.race([exited, timeout(SHUTDOWN_TIMEOUT_MS)]);
-      if (!state.exited) {
-        child.kill("SIGTERM");
-        await Promise.race([exited, timeout(1_000)]);
-        if (!state.exited) child.kill("SIGKILL");
-      }
-      failAll(new Error("Subagent session is closed."));
-      events.end();
-    })();
-    return disposal;
-  };
-
   // Wait until the child answers before handing the session to the manager.
   let ready: { sessionFile?: string; sessionId?: string };
+  let startupTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     ready = (await Promise.race([
       request({ type: "get_state" }),
-      new Promise((_resolve, reject) =>
-        setTimeout(
+      new Promise((_resolve, reject) => {
+        startupTimer = setTimeout(
           () => reject(new Error("The subagent process did not start in time.")),
-          STARTUP_TIMEOUT_MS,
-        ).unref?.(),
-      ),
+          startupTimeoutMs,
+        );
+        startupTimer.unref?.();
+      }),
     ])) as { sessionFile?: string; sessionId?: string };
   } catch (error) {
     await dispose();
     throw new SpawnError({ message: boundedError(error) });
+  } finally {
+    if (startupTimer) clearTimeout(startupTimer);
   }
   state.sessionFile = ready.sessionFile ?? state.sessionFile;
   state.sessionId = ready.sessionId;
@@ -407,18 +552,27 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
   void request({ type: "set_session_name", name: `subagent: ${task.title}` }).catch(() => undefined);
 
   const startRun = (text: string) => {
+    state.runController.abort();
+    state.runController = new AbortController();
+    state.runState = "starting";
     state.runError = undefined;
     state.settled = false;
-    state.runStartIndex = state.messages.length;
+    state.messages.length = 0;
+    state.runStartIndex = 0;
     emit({ _tag: "RunStarted" });
     request({ type: "prompt", message: text }).then(
       (data) => {
         // A handled prompt (for example an extension command) starts no run.
-        if ((data as { disposition?: string } | undefined)?.disposition === "handled" && !state.streaming) settle();
+        if (
+          (data as { disposition?: string } | undefined)?.disposition === "handled" &&
+          state.runState === "starting"
+        ) {
+          settle();
+        }
       },
       (error) => {
         state.runError = boundedError(error);
-        if (!state.streaming) settle();
+        if (state.runState === "starting") settle();
       },
     );
   };
@@ -430,8 +584,8 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
     meta: currentMeta,
     subscribe: (listener, onEnd) => events.subscribe(listener, onEnd),
     send: async (text) => {
-      if (state.closed || state.exited) throw new SendError({ message: "Subagent session is closed." });
-      if (state.streaming) {
+      if (state.runState === "closed" || state.exited) throw new SendError({ message: "Subagent session is closed." });
+      if (state.runState === "starting" || state.runState === "streaming") {
         try {
           await request({ type: "steer", message: text });
         } catch (error) {
@@ -442,14 +596,18 @@ export async function makeProcessSession(task: SpawnTask): Promise<SubagentSessi
       startRun(text);
     },
     interrupt: async () => {
-      if (state.closed || state.exited) return;
+      const isClosed = () => state.runState === "closed";
+      if (isClosed() || state.exited) return;
       clearToolTimers();
+      state.runController.abort();
       await request({ type: "clear_queue" }).catch(() => undefined);
       await request({ type: "abort" }).catch(() => undefined);
-      while (!state.closed && !state.exited && state.streaming) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+      const deadline = Date.now() + 1_000;
+      while (!isClosed() && !state.exited && state.runState === "streaming" && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      if (!state.closed && !state.settled) {
+      if (!isClosed() && !state.settled) {
+        state.runState = "idle";
         state.settled = true;
         emit({ _tag: "RunSettled", outcome: { _tag: "Interrupted" } });
       }

@@ -9,9 +9,9 @@ export const WORKTREE_ISOLATION_DESCRIPTION =
   "Default none. Use worktree only when concurrent writers would overlap; it needs a clean source checkout.";
 
 export const SUBAGENT_SPAWN_PROMPT_GUIDELINES = [
-  "Use spawn_agent or task only when the user asks to delegate or run work in parallel. Unless fork_turns is set, write a message that stands on its own: the goal, relevant paths, allowed scope, and the report you expect.",
-  "Use agent_type explore or a read-only capability for investigation that must not edit files. Keep isolation none unless concurrent writers would overlap; review a worktree child's changes and bring them back with apply_agent_changes.",
-  "After starting children, continue independent work or end the turn. Their results arrive as messages that start your next turn; continue from them instead of polling wait_agent, check_agent, or list_agents.",
+  "Use spawn_subagent or task only when the user asks to delegate or run work in parallel. Unless fork_turns is set, write a message that stands on its own: the goal, relevant paths, allowed scope, and the report you expect.",
+  "Use agent_type explore or a read-only capability for investigation that must not edit files. Keep isolation none unless concurrent writers would overlap; review a worktree child's changes and bring them back with apply_subagent_changes.",
+  "After starting children, continue independent work or end the turn. Their results arrive as messages that start your next turn; continue from them instead of polling wait_subagent, check_subagent, or list_subagents.",
 ];
 
 export const SUBAGENT_SPAWN_PARAMETER_DESCRIPTIONS = {

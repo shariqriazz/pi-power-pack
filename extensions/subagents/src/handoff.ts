@@ -38,16 +38,24 @@ export function createHandoffs(pi: ExtensionAPI, deliver: ReturnType<typeof sett
     holds.get(id)?.();
     holds.delete(id);
   }
+  function releaseAll() {
+    for (const id of [...holds.keys()]) release(id);
+  }
   function hold(id: string) {
-    if (!dependent.has(id) || questions.has(id)) return;
+    if (!dependent.has(id) || questions.size > 0) return;
     release(id);
     // Keep the run open at settlement, never inside execute(): the lead must be free to answer questions.
     deliver.hold(`subagent:${id}`, new Promise<void>((resolve) => holds.set(id, resolve)));
+  }
+  function reholdAll() {
+    if (questions.size > 0) return;
+    for (const id of dependent) hold(id);
   }
   function finish(id: string) {
     release(id);
     dependent.delete(id);
     questions.delete(id);
+    reholdAll();
   }
 
   async function dispatch(
@@ -72,12 +80,13 @@ export function createHandoffs(pi: ExtensionAPI, deliver: ReturnType<typeof sett
             model: profile.model ?? (ctx.model && `${ctx.model.provider}/${ctx.model.id}`),
             thinking: profile.thinking ?? pi.getThinkingLevel(),
             trusted: ctx.isProjectTrusted(),
-            review: config.fusionReviewTurns,
+            review: config.fusionReviewTurns ?? 40,
           }),
         )
         .digest("hex");
       const previous = bindingFor(ctx, stream);
       const live = previous && manager.view.get(previous.id);
+      const liveSendable = Boolean(previous && manager.view.isLiveSendable(previous.id));
       const record = previous && lookup(previous.id);
       if (record && ownedByAnotherProcess(record)) {
         throw new Error(
@@ -89,7 +98,9 @@ export function createHandoffs(pi: ExtensionAPI, deliver: ReturnType<typeof sett
         (live ?? record)?.cwd === ctx.cwd &&
         (live?.meta.agentType ?? record?.agentType) === "sidekick" &&
         (live?.meta.capability ?? record?.capability) === profile.capability &&
-        Boolean(live || (record?.sessionFile && statSync(record.sessionFile, { throwIfNoEntry: false })?.isFile()));
+        Boolean(
+          liveSendable || (record?.sessionFile && statSync(record.sessionFile, { throwIfNoEntry: false })?.isFile()),
+        );
       // Even a matching model pair must not put a second writer in a busy workstream.
       if (live?.status === "running") {
         if (!reuse)
@@ -98,7 +109,7 @@ export function createHandoffs(pi: ExtensionAPI, deliver: ReturnType<typeof sett
         return undefined;
       }
       let snap: SubagentSnapshot;
-      if (reuse && live) {
+      if (reuse && live && liveSendable) {
         await manager.send(live.id, message);
         snap = manager.view.get(live.id)!;
       } else {
@@ -131,11 +142,11 @@ export function createHandoffs(pi: ExtensionAPI, deliver: ReturnType<typeof sett
     hold,
     question(id: string) {
       questions.add(id);
-      release(id);
+      releaseAll();
     },
     answered(id: string) {
       questions.delete(id);
-      hold(id);
+      reholdAll();
     },
     clear() {
       for (const id of holds.keys()) release(id);

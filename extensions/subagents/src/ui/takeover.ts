@@ -10,7 +10,7 @@ import type { ExtensionCommandContext, KeybindingsManager, Theme } from "@earend
 import type { Component, Focusable, TUI } from "@earendil-works/pi-tui";
 import { Input, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { formatElapsed, latestText, type SubagentSnapshot } from "../domain.ts";
-import { contextPercent, formatContextUtilization } from "../../../shared/context-utilization.ts";
+import { contextPercent, formatContextUtilization } from "../context-utilization.ts";
 import {
   clearFinished,
   dashboardRows,
@@ -19,11 +19,10 @@ import {
   oneLine,
   padLine,
   stateLabel,
-  viewportSlice,
 } from "../../../shared/tui-dashboard.ts";
 import type { SubagentReadModel } from "../manager.ts";
 import { workOutcome, outcomeColor } from "../fusion.ts";
-import { buildTranscriptLines } from "./transcript.ts";
+import { buildLiveTranscriptLines, renderTranscriptItem } from "./transcript.ts";
 
 function configuredKeys(keybindings: KeybindingsManager, binding: Parameters<KeybindingsManager["getKeys"]>[0]) {
   return keybindings.getKeys(binding).join("/") || "unbound";
@@ -99,6 +98,49 @@ export async function openSubagentTakeover(ctx: ExtensionCommandContext, view: S
   );
 }
 
+export function renderPeerMessages(
+  messages: ReturnType<SubagentReadModel["peerMessages"]>,
+  width: number,
+  maxRows: number,
+  theme: Theme,
+): string[] {
+  const safeMaxRows = Math.max(5, maxRows);
+  const bodyBudget = Math.max(1, safeMaxRows - 4);
+  const groups: string[][] = [];
+  let usedRows = 0;
+
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    const time = new Date(message.sentAt).toLocaleTimeString();
+    const state = message.status === "delivered" ? theme.fg("success", "✓") : theme.fg("error", "✗");
+    const senderName = oneLine(message.sender);
+    const sender = message.senderId ? `${senderName} (${oneLine(message.senderId)})` : senderName;
+    const group: string[] = [
+      truncateToWidth(
+        `${state} ${time} ${sender} → ${oneLine(message.targetTitle)} (${oneLine(message.targetId)})`,
+        width,
+      ),
+      truncateToWidth(`  ${oneLine(message.message)}`, width),
+    ];
+    if (message.error) group.push(truncateToWidth(theme.fg("error", `  ${oneLine(message.error)}`), width));
+    if (usedRows + group.length > bodyBudget) {
+      if (groups.length === 0) groups.push(group.slice(0, bodyBudget));
+      break;
+    }
+    groups.push(group);
+    usedRows += group.length;
+  }
+  groups.reverse();
+
+  return [
+    theme.fg("accent", theme.bold("Peer coordination")),
+    theme.fg("border", "─".repeat(Math.max(1, width))),
+    ...groups.flat(),
+    theme.fg("border", "─".repeat(Math.max(1, width))),
+    truncateToWidth(theme.fg("dim", "Enter/Esc close"), width),
+  ];
+}
+
 export async function openPeerMessageViewer(ctx: ExtensionCommandContext, view: SubagentReadModel) {
   if (view.peerMessages().length === 0) {
     ctx.ui.notify("No peer messages yet", "info");
@@ -106,7 +148,14 @@ export async function openPeerMessageViewer(ctx: ExtensionCommandContext, view: 
   }
   await ctx.ui.custom<null>(
     (tui, theme, keybindings, done) => {
-      const unsubscribe = view.subscribe(() => tui.requestRender());
+      let lastCount = view.peerMessages().length;
+      const unsubscribe = view.subscribe(() => {
+        const count = view.peerMessages().length;
+        if (count !== lastCount) {
+          lastCount = count;
+          tui.requestRender();
+        }
+      });
       let closed = false;
       const close = () => {
         if (closed) return;
@@ -120,21 +169,8 @@ export async function openPeerMessageViewer(ctx: ExtensionCommandContext, view: 
             close();
         },
         render(width: number) {
-          const messages = view.peerMessages().slice(-Math.max(1, (tui.terminal.rows || 30) - 5));
-          const lines = [theme.fg("accent", theme.bold("Peer coordination")), theme.fg("border", "─".repeat(width))];
-          for (const message of messages) {
-            const time = new Date(message.sentAt).toLocaleTimeString();
-            const state = message.status === "delivered" ? theme.fg("success", "✓") : theme.fg("error", "✗");
-            const sender = message.senderId ? `${message.sender} (${message.senderId})` : message.sender;
-            lines.push(
-              truncateToWidth(`${state} ${time} ${sender} → ${message.targetTitle} (${message.targetId})`, width),
-            );
-            lines.push(truncateToWidth(`  ${message.message}`, width));
-            if (message.error) lines.push(truncateToWidth(theme.fg("error", `  ${message.error}`), width));
-          }
-          lines.push(theme.fg("border", "─".repeat(width)));
-          lines.push(truncateToWidth(theme.fg("dim", "Enter/Esc close"), width));
-          return lines;
+          const maxRows = Math.max(5, (tui.terminal.rows || 30) - 4);
+          return renderPeerMessages(view.peerMessages(), width, maxRows, theme);
         },
         invalidate() {},
         dispose() {
@@ -370,13 +406,42 @@ export class SubagentDashboard implements Component {
 
   private renderRows(subs: ReadonlyArray<SubagentSnapshot>, width: number, height: number, compact: boolean): string[] {
     const theme = this.theme;
-    const out: string[] = [];
-    const viewport = viewportSlice(subs, this.selection.index, height);
+    const total = subs.length;
+    if (total === 0 || height <= 0) return [];
 
-    for (let row = 0; row < viewport.items.length; row++) {
-      const snap = viewport.items[row];
-      const index = viewport.start + row;
-      const selected = index === this.selection.index;
+    const selectedIndex = Math.min(Math.max(0, this.selection.index), total - 1);
+    let start = 0;
+    let end = total;
+    let showIndicators = false;
+
+    if (total > height) {
+      if (height <= 2) {
+        start = Math.min(selectedIndex, total - height);
+        end = start + height;
+      } else {
+        showIndicators = true;
+        const edgeCapacity = height - 1;
+        if (selectedIndex < edgeCapacity) {
+          start = 0;
+          end = edgeCapacity;
+        } else if (selectedIndex >= total - edgeCapacity) {
+          start = total - edgeCapacity;
+          end = total;
+        } else {
+          const visibleItems = height - 2;
+          start = Math.max(1, Math.min(selectedIndex - Math.floor(visibleItems / 2), total - 1 - visibleItems));
+          end = start + visibleItems;
+        }
+      }
+    }
+
+    const out: string[] = [];
+    if (showIndicators && start > 0) {
+      out.push(truncateToWidth(theme.fg("dim", `   ↑ ${start} more`), width));
+    }
+    for (let index = start; index < end; index++) {
+      const snap = subs[index]!;
+      const selected = index === selectedIndex;
       const marker = selected ? theme.fg("accent", "❯") : " ";
       const title = selected ? theme.fg("accent", oneLine(snap.title)) : theme.fg("text", oneLine(snap.title));
       const left = ` ${marker} ${statusGlyph(snap, theme)} ${title} ${theme.fg("dim", snap.id)}`;
@@ -392,12 +457,8 @@ export class SubagentDashboard implements Component {
       const line = joinSides(left, `${rightParts.join(theme.fg("dim", " · "))} `, width);
       out.push(selected ? theme.bg("selectedBg", padLine(line, width)) : line);
     }
-    if (viewport.start > 0 && out.length > 0) {
-      out[0] = truncateToWidth(theme.fg("dim", `   ↑ ${viewport.start} more`), width);
-    }
-    const below = subs.length - viewport.start - viewport.items.length;
-    if (below > 0 && out.length > 0) {
-      out[out.length - 1] = truncateToWidth(theme.fg("dim", `   ↓ ${below} more`), width);
+    if (showIndicators && end < total) {
+      out.push(truncateToWidth(theme.fg("dim", `   ↓ ${total - end} more`), width));
     }
     return out;
   }
@@ -448,7 +509,7 @@ export class SubagentDashboard implements Component {
     const latest = oneLine(latestText(snap) || snap.errorText || "No output yet.");
     const preview = wrapTextWithAnsi(latest, Math.max(10, width - 2)).slice(0, Math.max(1, height - lines.length - 3));
     lines.push(...preview.map((line) => ` ${theme.fg(snap.errorText ? "error" : "toolOutput", line)}`));
-    lines.push("", truncateToWidth(` ${theme.fg("dim", snap.cwd)}`, width));
+    lines.push("", truncateToWidth(` ${theme.fg("dim", oneLine(snap.cwd))}`, width));
     return lines.slice(0, height);
   }
 
@@ -473,8 +534,12 @@ export class TakeoverView implements Component, Focusable {
   private unsubscribe: () => void;
   private renderTimer?: ReturnType<typeof setTimeout>;
   private ticker: ReturnType<typeof setInterval>;
-  private transcriptCacheKey = "";
-  private transcriptCache: string[] = [];
+  private finalizedWidth = -1;
+  private finalizedCount = 0;
+  private finalizedLines: string[] = [];
+  private liveCacheKey = "";
+  private liveLines: string[] = [];
+  private sendError?: string;
   private closed = false;
 
   private _focused = false;
@@ -507,10 +572,16 @@ export class TakeoverView implements Component, Focusable {
     this.input.onSubmit = (value: string) => {
       const text = value.trim();
       if (!text) return;
+      this.sendError = undefined;
       this.input.setValue("");
-      this.view.requestSend(this.id, text);
       this.scrollOffset = 0;
       this.tui.requestRender();
+      void Promise.resolve(this.view.requestSend(this.id, text)).catch((error) => {
+        if (this.closed) return;
+        this.sendError = oneLine(error instanceof Error ? error.message : String(error));
+        if (!this.input.getValue().trim()) this.input.setValue(text);
+        this.tui.requestRender();
+      });
     };
   }
 
@@ -576,18 +647,34 @@ export class TakeoverView implements Component, Focusable {
       this.tui.requestRender();
       return;
     }
+    if (this.sendError) this.sendError = undefined;
     this.input.handleInput(data);
     this.tui.requestRender();
   }
 
   private transcriptLines(snap: SubagentSnapshot, width: number): string[] {
+    if (this.finalizedWidth !== width || snap.transcript.length < this.finalizedCount) {
+      this.finalizedWidth = width;
+      this.finalizedCount = 0;
+      this.finalizedLines = [];
+      this.liveCacheKey = "";
+    }
+    while (this.finalizedCount < snap.transcript.length) {
+      const rendered = renderTranscriptItem(snap.transcript[this.finalizedCount]!, width, this.theme);
+      this.finalizedCount++;
+      if (rendered.length === 0) continue;
+      if (this.finalizedLines.length > 0) this.finalizedLines.push("");
+      this.finalizedLines.push(...rendered);
+    }
+
     const live = snap.liveAssistant;
     const toolVersion = snap.liveTools
       .map((tool) => `${tool.toolId}:${tool.done ? 1 : 0}:${tool.isError ? 1 : 0}:${tool.outputPreview ?? ""}`)
       .join("|");
-    const key = [
+    const hasFinalized = this.finalizedLines.length > 0;
+    const liveKey = [
       width,
-      snap.transcript.length,
+      hasFinalized ? 1 : 0,
       live?.text.length ?? 0,
       live?.thinking.length ?? 0,
       toolVersion,
@@ -596,11 +683,11 @@ export class TakeoverView implements Component, Focusable {
       snap.queued.map((message) => `${message.kind}:${message.text}`).join("|"),
       snap.status,
     ].join(":");
-    if (key !== this.transcriptCacheKey) {
-      this.transcriptCacheKey = key;
-      this.transcriptCache = buildTranscriptLines(snap, width, this.theme);
+    if (liveKey !== this.liveCacheKey) {
+      this.liveCacheKey = liveKey;
+      this.liveLines = buildLiveTranscriptLines(snap, width, this.theme, hasFinalized);
     }
-    return this.transcriptCache;
+    return this.liveLines.length > 0 ? [...this.finalizedLines, ...this.liveLines] : this.finalizedLines;
   }
 
   private viewportHeight(): number {
@@ -626,9 +713,9 @@ export class TakeoverView implements Component, Focusable {
     const utilization = formatContextUtilization(snap.usage);
     const header =
       `${statusGlyph(snap, theme)} ` +
-      theme.fg("accent", theme.bold(`${snap.id} · ${snap.title}`)) +
+      theme.fg("accent", theme.bold(`${snap.id} · ${oneLine(snap.title)}`)) +
       theme.fg("muted", ` · ${workOutcome(snap.status, snap.finalText) ?? snap.status} · ${formatElapsed(snap)}`) +
-      theme.fg("dim", ` · ${snap.backend}: ${snap.meta.modelLabel ?? "?"}`) +
+      theme.fg("dim", ` · pi: ${snap.meta.modelLabel ?? "?"}`) +
       (utilization ? theme.fg("dim", ` · ${utilization}`) : "");
     lines.push(truncateToWidth(header, width));
     const percent = contextPercent(snap.usage);
@@ -649,15 +736,16 @@ export class TakeoverView implements Component, Focusable {
     // inside the viewport so streaming/scrolling never changes overlay height.
     const transcript = this.transcriptLines(snap, width);
     const viewport = this.viewportHeight();
-    const errorRows = snap.errorText ? 1 : 0;
+    const errorMessage = this.sendError || snap.errorText;
+    const errorRows = errorMessage ? 1 : 0;
     const scrollRows = this.scrollOffset > 0 ? 1 : 0;
     const transcriptCapacity = Math.max(1, viewport - errorRows - scrollRows);
     const maxOffset = Math.max(0, transcript.length - transcriptCapacity);
     if (this.scrollOffset > maxOffset) this.scrollOffset = maxOffset;
 
     const body: string[] = [];
-    if (snap.errorText) {
-      body.push(truncateToWidth(theme.fg("error", `error: ${snap.errorText}`), width));
+    if (errorMessage) {
+      body.push(truncateToWidth(theme.fg("error", `error: ${oneLine(errorMessage)}`), width));
     }
 
     const capacity = Math.max(1, viewport - body.length - (this.scrollOffset > 0 ? 1 : 0));
@@ -688,7 +776,11 @@ export class TakeoverView implements Component, Focusable {
   }
 
   invalidate(): void {
-    this.transcriptCacheKey = "";
+    this.finalizedWidth = -1;
+    this.finalizedCount = 0;
+    this.finalizedLines = [];
+    this.liveCacheKey = "";
+    this.liveLines = [];
     this.input.invalidate();
   }
 }

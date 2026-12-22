@@ -12,7 +12,6 @@ import type { ModelRegistry, SessionManager } from "@earendil-works/pi-coding-ag
 import type { CapabilityMode, ChildSessionOptions, IsolationMode } from "./config.ts";
 import type { WorktreeInfo } from "./worktree.ts";
 
-export type BackendName = "pi";
 export type SubagentOrigin = "model" | "btw";
 
 /** Pi thinking levels. Omitted means inherit the parent level. */
@@ -70,8 +69,6 @@ export interface SpawnTask {
   readonly isolation: IsolationMode;
   readonly maxConcurrent: number;
   readonly fusionReviewTurns?: number;
-  /** Independent concurrency pool; subagents without one share `default`. */
-  readonly concurrencyGroup?: string;
   readonly worktree?: WorktreeInfo;
   /** Existing child session to continue with a new prompt. */
   readonly resumeSession?: SessionManager;
@@ -81,7 +78,6 @@ export interface SpawnTask {
 }
 
 export interface SubagentMeta {
-  readonly backend: BackendName;
   readonly origin: SubagentOrigin;
   /** Display label, e.g. "openai-codex/gpt-5.6-sol". */
   readonly modelLabel?: string;
@@ -96,7 +92,6 @@ export interface SubagentMeta {
   readonly capability?: CapabilityMode;
   readonly isolation?: IsolationMode;
   readonly worktree?: WorktreeInfo;
-  readonly concurrencyGroup?: string;
   readonly resumedFrom?: string;
 }
 
@@ -244,7 +239,6 @@ export interface PeerMessage {
 
 export interface SubagentSnapshot {
   readonly id: string;
-  readonly backend: BackendName;
   readonly title: string;
   readonly prompt: string;
   readonly cwd: string;
@@ -261,7 +255,7 @@ export interface SubagentSnapshot {
   readonly queued: ReadonlyArray<QueuedMessage>;
   /** Final text of the most recent completed run (v1 `finalOutput`). */
   readonly finalText: string;
-  /** Count of finalized assistant messages (for check_agent). */
+  /** Count of finalized assistant messages (for check_subagent). */
   readonly turns: number;
 }
 
@@ -287,14 +281,6 @@ export class SpawnError extends Error {
   constructor(options: { readonly message: string }) {
     super(options.message);
     this.name = "SpawnError";
-  }
-}
-
-export class BackendUnavailableError extends Error {
-  readonly _tag = "BackendUnavailableError";
-  constructor(options: { readonly message: string }) {
-    super(options.message);
-    this.name = "BackendUnavailableError";
   }
 }
 

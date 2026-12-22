@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -124,5 +124,66 @@ test("commit-aware cherry-pick is preflighted and preserves the child commit", a
   } finally {
     if (worktree) await discardAgentWorktree(exec, worktree);
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("worktree patch preserves exact bytes across UTF-8, Latin-1, binary, empty, and deleted files; discard is idempotent after prune", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "pi-subagent-bytes-worktree-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-subagent-bytes-agent-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  let worktree: Awaited<ReturnType<typeof createAgentWorktree>> | undefined;
+  try {
+    await exec("git", ["-C", repo, "init", "-q"]);
+    await exec("git", ["-C", repo, "config", "user.email", "test@example.invalid"]);
+    await exec("git", ["-C", repo, "config", "user.name", "Pi Test"]);
+    const initialLatin1 = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]); // "café\n" in Latin-1 (invalid UTF-8)
+    writeFileSync(join(repo, "latin1.txt"), initialLatin1);
+    writeFileSync(join(repo, "remove.txt"), "delete me\n");
+    await exec("git", ["-C", repo, "add", "latin1.txt", "remove.txt"]);
+    await exec("git", ["-C", repo, "commit", "-qm", "initial"]);
+
+    worktree = await createAgentWorktree(exec, repo, "bytes-test");
+    // Delete the subagent-worktrees parent cache dir? Keep worktree.path intact, just confirm patch dir mkdir works
+    // even if a separate agentDir is used when applying.
+    const nextLatin1 = Buffer.from([0x72, 0xe9, 0x73, 0x75, 0x6d, 0xe9, 0x20, 0xff, 0xfe, 0x0a]);
+    const binaryBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0xff, 0x00, 0x42]);
+    const utf8Text = "héllo 🌍\nline 2\n";
+    writeFileSync(join(worktree.path, "latin1.txt"), nextLatin1);
+    writeFileSync(join(worktree.path, "bin.dat"), binaryBytes);
+    writeFileSync(join(worktree.path, "utf8.txt"), utf8Text);
+    writeFileSync(join(worktree.path, "empty.txt"), "");
+    rmSync(join(worktree.path, "remove.txt"));
+
+    // Point PI_CODING_AGENT_DIR to a fresh directory with no subagent-worktrees/ folder yet (DA-29).
+    const freshAgentDir = mkdtempSync(join(tmpdir(), "pi-subagent-fresh-agent-"));
+    process.env.PI_CODING_AGENT_DIR = freshAgentDir;
+    try {
+      const applied = await applyAgentWorktree(exec, worktree);
+      assert.equal(applied.changed, true);
+      assert.deepEqual(readFileSync(join(repo, "latin1.txt")), nextLatin1);
+      assert.deepEqual(readFileSync(join(repo, "bin.dat")), binaryBytes);
+      assert.equal(readFileSync(join(repo, "utf8.txt"), "utf8"), utf8Text);
+      assert.equal(readFileSync(join(repo, "empty.txt"), "utf8"), "");
+      assert.equal(existsSync(join(repo, "remove.txt")), false);
+    } finally {
+      rmSync(freshAgentDir, { recursive: true, force: true });
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+    }
+
+    // Externally delete and prune the worktree, then verify discardAgentWorktree succeeds and removes the branch.
+    rmSync(worktree.path, { recursive: true, force: true });
+    await exec("git", ["-C", repo, "worktree", "prune"]);
+    await discardAgentWorktree(exec, worktree);
+    await discardAgentWorktree(exec, worktree); // idempotent second call
+    const branchCheck = await exec("git", ["-C", repo, "rev-parse", "--verify", `refs/heads/${worktree.branch}`]);
+    assert.notEqual(branchCheck.code, 0);
+    worktree = undefined;
+  } finally {
+    if (worktree) await discardAgentWorktree(exec, worktree).catch(() => undefined);
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(agentDir, { recursive: true, force: true });
   }
 });

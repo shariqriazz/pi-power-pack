@@ -16,7 +16,6 @@ import {
   formatSize,
   getMarkdownTheme,
   SessionManager,
-  sessionEntryToContextMessages,
   truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
@@ -25,7 +24,7 @@ import { StringEnum } from "../shared/string-enum.ts";
 import { clearActivitySource, setActivitySource } from "../shared/activity-dock.ts";
 import { settlementDelivery } from "../shared/settlement-delivery.ts";
 import { toolCallCard, toolResultCard } from "../shared/tool-card.ts";
-import { resolveStandaloneChildProjectTrust } from "../shared/child-session.ts";
+import { isChildResourceLoad, resolveStandaloneChildProjectTrust } from "./src/child-session.ts";
 import { clearFinished, dashboardRows, oneLine, sanitizeTerminalText } from "../shared/tui-dashboard.ts";
 import {
   formatElapsed,
@@ -36,7 +35,7 @@ import {
   type SubagentOrigin,
   type SubagentSnapshot,
 } from "./src/domain.ts";
-import { formatContextUtilization } from "../shared/context-utilization.ts";
+import { formatContextUtilization } from "./src/context-utilization.ts";
 import { piBackend } from "./src/backends/pi.ts";
 import { createSubagentManager, type SubagentManagerShape } from "./src/manager.ts";
 import {
@@ -86,6 +85,7 @@ import {
   loadSubagentCatalog,
   ownedByAnotherProcess,
   upsertSubagentCatalog,
+  upsertSubagentCatalogBatch,
   type ArchivedSubagent,
 } from "./src/catalog.ts";
 import { CHILD_ENV } from "./src/child-bridge.ts";
@@ -164,8 +164,8 @@ function truncatedOutput(snap: SubagentSnapshot, maxBytes = SUBAGENT_OUTPUT_MAX_
 }
 
 export default function (pi: ExtensionAPI) {
-  // A process-runtime child is managed by its parent; it must not manage children itself.
-  if (process.env[CHILD_ENV] === "1") return;
+  // Child sessions (process or in-process) are managed by their parent and never manage children themselves.
+  if (process.env[CHILD_ENV] === "1" || isChildResourceLoad()) return;
   const deliverSettlement = settlementDelivery(pi);
   const handoffs = createHandoffs(pi, deliverSettlement);
   const controls = createFusionControls(pi);
@@ -233,6 +233,7 @@ export default function (pi: ExtensionAPI) {
         const record: PeerMessage = { ...base, status: "delivered" };
         manager.view.recordPeerMessage(record);
         peerHistory.push(record);
+        if (peerHistory.length > 256) peerHistory.splice(0, peerHistory.length - 256);
         pi.appendEntry(SUBAGENT_PEER_MESSAGE_TYPE, record);
       } catch (error) {
         const record: PeerMessage = {
@@ -242,6 +243,7 @@ export default function (pi: ExtensionAPI) {
         };
         manager.view.recordPeerMessage(record);
         peerHistory.push(record);
+        if (peerHistory.length > 256) peerHistory.splice(0, peerHistory.length - 256);
         pi.appendEntry(SUBAGENT_PEER_MESSAGE_TYPE, record);
         throw error;
       }
@@ -280,7 +282,7 @@ export default function (pi: ExtensionAPI) {
             customType: "subagent-parent-message",
             content:
               `Pi subagent "${title}" is blocked and asks:\n\n${question}\n\n` +
-              `Reply with reply_question(question_id: "${id}", reply: "...").`,
+              `Reply with reply_subagent_question(question_id: "${id}", reply: "...").`,
             display: true,
             details: { title, kind: "question", questionId: id },
           },
@@ -292,9 +294,10 @@ export default function (pi: ExtensionAPI) {
 
   let unpublishRunning: (() => void) | undefined;
   /** Create the manager once per session and wire the extension hooks. */
-  const getManager = async (): Promise<SubagentManagerShape> => {
+  const getManager = (): SubagentManagerShape => {
     if (managerInstance) return managerInstance;
-    const manager = createSubagentManager(new Map([["pi", piBackend]]));
+    const manager = createSubagentManager(piBackend);
+    manager.view.setOnRunning(persistSnapshots);
     manager.view.setOnSettled(onSettled);
     manager.view.setOnUsage((snap, records) => {
       // pi.appendUsage exists since Pi 1.8.0; older Pi versions simply go without the ledger.
@@ -321,10 +324,10 @@ export default function (pi: ExtensionAPI) {
     return manager;
   };
 
-  const persistSnapshot = (snap: SubagentSnapshot) => {
+  const toArchiveRecord = (snap: SubagentSnapshot): ArchivedSubagent | undefined => {
     const sessionFile = snap.meta.sessionFilePath;
-    if (!sessionFile) return;
-    const record: ArchivedSubagent = {
+    if (!sessionFile) return undefined;
+    return {
       id: snap.id,
       title: snap.title,
       cwd: snap.cwd,
@@ -339,10 +342,22 @@ export default function (pi: ExtensionAPI) {
       updatedAt: Date.now(),
       ...(snap.status === "running" ? currentOwner() : {}),
     };
-    archived.set(record.id, record);
-    upsertSubagentCatalog(record);
-    pi.appendEntry(SUBAGENT_RECORD_TYPE, record);
   };
+
+  const persistSnapshots = (snaps: ReadonlyArray<SubagentSnapshot>) => {
+    const records: ArchivedSubagent[] = [];
+    for (const snap of snaps) {
+      const record = toArchiveRecord(snap);
+      if (!record) continue;
+      archived.set(record.id, record);
+      records.push(record);
+    }
+    if (records.length === 0) return;
+    upsertSubagentCatalogBatch(records);
+    for (const record of records) pi.appendEntry(SUBAGENT_RECORD_TYPE, record);
+  };
+
+  const persistSnapshot = (snap: SubagentSnapshot) => persistSnapshots([snap]);
 
   /** The freshest record across processes, so ownership checks see other Pi sessions. */
   const latestRecord = (id: string) => {
@@ -383,9 +398,9 @@ export default function (pi: ExtensionAPI) {
     const config = controls.config(ctx, Boolean(options.resumeFrom));
     const liveSource = options.resumeFrom ? manager.view.get(options.resumeFrom) : undefined;
     if (liveSource?.status === "running") {
-      throw new Error(`Cannot resume running subagent "${options.resumeFrom}"; use send_message instead.`);
+      throw new Error(`Cannot resume running subagent "${options.resumeFrom}"; use send_subagent_message instead.`);
     }
-    if (liveSource) {
+    if (liveSource && manager.view.isLiveSendable(liveSource.id)) {
       // A live session keeps the policy it was created with; silently accepting a
       // different one would misreport what the child can do.
       const overrides = [
@@ -400,11 +415,10 @@ export default function (pi: ExtensionAPI) {
       ].filter(Boolean);
       if (overrides.length) {
         throw new Error(
-          `Subagent "${liveSource.id}" is still loaded and keeps its existing settings; omit ${overrides.join(", ")} or close it first.`,
+          `Subagent "${liveSource.id}" is still loaded and keeps its existing settings; omit ${overrides.join(", ")} or spawn a new subagent.`,
         );
       }
       await manager.send(liveSource.id, options.message);
-      persistSnapshot(manager.view.get(liveSource.id)!);
       return { resumed: manager.view.get(liveSource.id)!, cleanup: async () => {} };
     }
     const archivedSource = options.resumeFrom ? latestRecord(options.resumeFrom) : undefined;
@@ -438,8 +452,13 @@ export default function (pi: ExtensionAPI) {
     const forkTurns = resumeSessionFile ? undefined : parseForkTurns(options.forkTurns);
 
     let cwd = path.resolve(ctx.cwd, options.cwd ?? ".");
-    const resumedWorktree = archivedSource?.worktree;
-    if (resumeSessionFile) cwd = resumedWorktree?.path ?? archivedSource?.cwd ?? cwd;
+    const resumedWorktree = profile.isolation === "worktree" ? archivedSource?.worktree : undefined;
+    if (resumeSessionFile) {
+      if (resumedWorktree) cwd = resumedWorktree.path;
+      else if (!options.cwd) {
+        cwd = (archivedSource?.worktree ? archivedSource.worktree.baseCwd : archivedSource?.cwd) ?? cwd;
+      }
+    }
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
       throw new Error(`cwd is not a directory: ${cwd}`);
     }
@@ -449,6 +468,7 @@ export default function (pi: ExtensionAPI) {
 
     let worktree = resumedWorktree;
     let createdWorktree = false;
+    const trustSourceCwd = worktree?.baseCwd ?? cwd;
     if (profile.isolation === "worktree" && !worktree) {
       worktree = await createAgentWorktree(
         (command, args, execOptions) => pi.exec(command, args, execOptions),
@@ -474,10 +494,7 @@ export default function (pi: ExtensionAPI) {
       const inheritedMessages =
         forkTurns === undefined
           ? []
-          : forkConversation(
-              ctx.sessionManager.buildContextEntries().flatMap(sessionEntryToContextMessages),
-              forkTurns,
-            );
+          : forkConversation(ctx.sessionManager.buildSessionProjection().messages, forkTurns);
       return {
         cleanup,
         task: {
@@ -505,7 +522,7 @@ export default function (pi: ExtensionAPI) {
             bridge: parentBridge(title, manager, preferredId),
             projectTrusted: resolveStandaloneChildProjectTrust({
               parentCwd: ctx.cwd,
-              childCwd: cwd,
+              childCwd: trustSourceCwd,
               parentTrusted: ctx.isProjectTrusted(),
             }),
             inheritedModel: ctx.model ?? undefined,
@@ -526,9 +543,7 @@ export default function (pi: ExtensionAPI) {
     const prepared = await preparePiAgent(manager, ctx, options);
     if (prepared.resumed) return prepared.resumed;
     try {
-      const snap = await manager.spawn("pi", prepared.task!);
-      persistSnapshot(snap);
-      return snap;
+      return await manager.spawn(prepared.task!);
     } catch (error) {
       await prepared.cleanup();
       throw error;
@@ -546,7 +561,7 @@ export default function (pi: ExtensionAPI) {
 
   const updateStatus = (manager: SubagentManagerShape) => {
     if (!ui) return;
-    const subs = manager.view.active();
+    const subs = manager.view.list();
     const runningSnapshots = subs.filter((snap) => snap.status === "running");
     if (activityContext) {
       setActivitySource(
@@ -593,6 +608,11 @@ export default function (pi: ExtensionAPI) {
   };
 
   const onSettled = (snap: SubagentSnapshot, consumed: boolean) => {
+    for (const [questionId, pending] of [...pendingQuestions.entries()]) {
+      if (pending.senderId !== snap.id) continue;
+      pendingQuestions.delete(questionId);
+      pending.reject(new Error(`Subagent ${snap.id} settled before question was answered.`));
+    }
     handoffs.finish(snap.id);
     persistSnapshot(snap);
     if (snap.meta.origin === "btw") {
@@ -617,8 +637,8 @@ export default function (pi: ExtensionAPI) {
     unpublishRunning?.();
     unpublishRunning = publishSessionLines(RUNNING_SUBAGENTS, sessionKeyOf(ctx), () =>
       (managerInstance?.view.list() ?? [])
-        .filter((snap) => snap.status === "running")
-        .map((snap) => `${snap.id}: "${oneLine(snap.title)}" (${snap.meta.agentType ?? snap.backend})`),
+        .filter((snap) => snap.status === "running" && snap.meta.origin !== "btw")
+        .map((snap) => `${snap.id}: "${oneLine(snap.title)}" (${snap.meta.agentType ?? "pi"})`),
     );
     archived.clear();
     peerHistory.length = 0;
@@ -668,7 +688,7 @@ export default function (pi: ExtensionAPI) {
     if (!managerInstance || event.messages.at(-1)?.role !== "user" || !controls.config(ctx).fusion) return;
     const active = managerInstance.view
       .list()
-      .filter((s) => s.status === "running" && s.meta.capability !== "read-only");
+      .filter((s) => s.status === "running" && s.meta.origin !== "btw" && s.meta.capability !== "read-only");
     if (!active.length) return;
     return {
       messages: [
@@ -687,13 +707,13 @@ export default function (pi: ExtensionAPI) {
   });
 
   // Fusion mode swaps the lead's activation rule and reveals the fusion skill.
-  // Children never have spawn_agent; they also hide the skill through hideFusionSkill.
+  // Children never have spawn_subagent; they also hide the skill through hideFusionSkill.
   pi.on("before_agent_start", (event, ctx) => {
     const options = event.systemPromptOptions;
-    const lead = options.selectedTools.includes("spawn_agent");
+    const lead = options.selectedTools.includes("spawn_subagent");
     const fusion = lead && controls.config(ctx).fusion;
-    if (fusion && options.toolGuidelines.spawn_agent) {
-      options.toolGuidelines.spawn_agent = options.toolGuidelines.spawn_agent.map((guideline) =>
+    if (fusion && options.toolGuidelines.spawn_subagent) {
+      options.toolGuidelines.spawn_subagent = options.toolGuidelines.spawn_subagent.map((guideline) =>
         guideline === SUBAGENT_SPAWN_PROMPT_GUIDELINES[0] ? FUSION_LEAD_GUIDELINE : guideline,
       );
     }
@@ -703,7 +723,7 @@ export default function (pi: ExtensionAPI) {
   // --- Tools -------------------------------------------------------------
 
   pi.registerTool({
-    name: "spawn_agent",
+    name: "spawn_subagent",
     label: "Spawn Pi Subagent",
     description: SUBAGENT_SPAWN_TOOL_DESCRIPTION,
     promptSnippet: SUBAGENT_SPAWN_PROMPT_SNIPPET,
@@ -756,7 +776,7 @@ export default function (pi: ExtensionAPI) {
       background: Type.Optional(Type.Boolean({ description: "Let a Fusion handoff run independently." })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const manager = await getManager();
+      const manager = getManager();
       const config = controls.config(ctx);
       const automatic =
         config.fusion &&
@@ -818,7 +838,6 @@ export default function (pi: ExtensionAPI) {
         };
       }
       const { snap, reused } = dispatched;
-      if (automatic && reused) persistSnapshot(snap);
 
       return {
         content: [
@@ -885,7 +904,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "wait_agent",
+    name: "wait_subagent",
     label: "Collect Pi Subagent Results",
     exposure: "model-only",
     annotations: { readOnlyHint: true, openWorldHint: false },
@@ -899,7 +918,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params) {
-      const manager = await getManager();
+      const manager = getManager();
       if (pendingQuestions.size > 0) {
         return {
           content: [{ type: "text", text: `A Pi subagent needs guidance:\n${pendingQuestionText()}` }],
@@ -930,12 +949,11 @@ export default function (pi: ExtensionAPI) {
       const snapshots = ids.map((id) => manager.view.get(id)!);
       const settled = snapshots.filter((snap) => snap.status !== "running");
       const pending = snapshots.filter((snap) => snap.status === "running");
-      // These results are returned here, so their queued notices must not arrive again later.
-      for (const snap of settled) deliverSettlement.withdraw(resultKey(snap.id));
 
       const sections: string[] = [];
       let remainingBytes = WAIT_OUTPUT_MAX_BYTES;
-      for (const snap of settled) {
+      for (let i = 0; i < settled.length; i++) {
+        const snap = settled[i]!;
         const verb = snap.status === "error" ? "failed" : snap.status === "cancelled" ? "was cancelled" : "finished";
         let section = `## ${snap.id} "${snap.title}" ${verb}`;
         if (snap.errorText) section += `\nError: ${snap.errorText}`;
@@ -944,10 +962,15 @@ export default function (pi: ExtensionAPI) {
         section += `\n\n${truncatedOutput(snap, outputBudget)}`;
         const sectionBytes = Buffer.byteLength(section, "utf8");
         if (sectionBytes > remainingBytes) {
-          sections.push(`## ${snap.id} "${snap.title}"\n\n[omitted: total result limit reached]`);
+          const omitted = settled.slice(i).map((item) => item.id);
+          sections.push(
+            `[omitted: total result limit reached for ${omitted.join(", ")}. Their notices remain queued or can be collected with wait_subagent.]`,
+          );
           break;
         }
         sections.push(section);
+        // Only withdraw notices for results actually included in this response.
+        deliverSettlement.withdraw(resultKey(snap.id));
         remainingBytes -= sectionBytes;
       }
       if (pending.length > 0) {
@@ -1016,7 +1039,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "close_agent",
+    name: "close_subagent",
     label: "Close Pi Subagents",
     exposure: "model-only",
     description: SUBAGENT_CANCEL_TOOL_DESCRIPTION,
@@ -1026,7 +1049,7 @@ export default function (pi: ExtensionAPI) {
       }),
     }),
     async execute(_toolCallId, params) {
-      const manager = await getManager();
+      const manager = getManager();
       const ids = [...new Set(params.ids)];
       if (ids.length === 0) throw new Error("Provide at least one subagent id.");
 
@@ -1086,7 +1109,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "check_agent",
+    name: "check_subagent",
     label: "Check Pi Subagent",
     exposure: "model-only",
     annotations: { readOnlyHint: true, openWorldHint: false },
@@ -1097,7 +1120,7 @@ export default function (pi: ExtensionAPI) {
       }),
     }),
     async execute(_toolCallId, params) {
-      const manager = await getManager();
+      const manager = getManager();
       const snap = manager.view.get(params.id);
       if (!snap) {
         const known = manager.view.list().map((s) => s.id);
@@ -1153,7 +1176,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "list_agent_profiles",
+    name: "list_subagent_profiles",
     label: "List Subagent Profiles",
     exposure: "model-only",
     annotations: { readOnlyHint: true, openWorldHint: false },
@@ -1215,14 +1238,14 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "list_agents",
+    name: "list_subagents",
     label: "List Pi Subagents",
     exposure: "model-only",
     annotations: { readOnlyHint: true, openWorldHint: false },
     description: SUBAGENT_LIST_TOOL_DESCRIPTION,
     parameters: Type.Object({}),
     async execute() {
-      const manager = await getManager();
+      const manager = getManager();
       const subs = manager.view.list();
       const liveIds = new Set(subs.map((snap) => snap.id));
       const resumable = [...archived.values()].filter((record) => !liveIds.has(record.id));
@@ -1267,7 +1290,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "send_message",
+    name: "send_subagent_message",
     label: "Message Pi Subagent",
     exposure: "model-only",
     description: "Send guidance to a running subagent, or start its next turn when it is idle.",
@@ -1276,11 +1299,10 @@ export default function (pi: ExtensionAPI) {
       message: Type.String({ description: "Guidance or follow-up" }),
     }),
     async execute(_toolCallId, params) {
-      const manager = await getManager();
+      const manager = getManager();
       const snap = manager.view.get(params.id);
       if (!snap) throw new Error(`Unknown Pi subagent id "${params.id}".`);
       await manager.send(params.id, params.message);
-      persistSnapshot(manager.view.get(params.id)!);
       handoffs.hold(params.id);
       return {
         content: [{ type: "text", text: `Sent message to ${params.id} "${snap.title}".` }],
@@ -1309,7 +1331,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "apply_agent_changes",
+    name: "apply_subagent_changes",
     label: "Manage Isolated Agent Changes",
     exposure: "model-only",
     description:
@@ -1323,7 +1345,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const manager = await getManager();
+      const manager = getManager();
       const snap = manager.view.get(params.id);
       const record = latestRecord(params.id);
       const worktree = snap?.meta.worktree ?? record?.worktree;
@@ -1401,7 +1423,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "reply_question",
+    name: "reply_subagent_question",
     label: "Reply to Pi Subagent",
     exposure: "model-only",
     description: "Answer a subagent's blocking question.",
@@ -1477,7 +1499,7 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const manager = await getManager();
+      const manager = getManager();
       const config = controls.config(ctx);
       if (params.tasks.length > config.maxConcurrent) {
         throw new Error(`Requested ${params.tasks.length} tasks, but maxConcurrent is ${config.maxConcurrent}.`);
@@ -1507,15 +1529,11 @@ export default function (pi: ExtensionAPI) {
       }
       let spawned: ReadonlyArray<SubagentSnapshot>;
       try {
-        spawned = await manager.spawnBatch(
-          "pi",
-          prepared.map((item) => item.task!),
-        );
+        spawned = await manager.spawnBatch(prepared.map((item) => item.task!));
       } catch (error) {
         await Promise.all(prepared.map((item) => item.cleanup()));
         throw error;
       }
-      for (const snap of spawned) persistSnapshot(snap);
       const lines = spawned.map((snap) => `- ${describeSubagent(snap)}`);
       return {
         content: [
@@ -1658,7 +1676,7 @@ export default function (pi: ExtensionAPI) {
         question = (await ctx.ui.input("By the way", "Ask a side question…"))?.trim() ?? "";
       }
       if (!question) return;
-      const manager = await getManager();
+      const manager = getManager();
       let snap: SubagentSnapshot;
       try {
         snap = await spawnPiAgent(manager, ctx, {
@@ -1738,7 +1756,7 @@ export default function (pi: ExtensionAPI) {
         }
         return;
       }
-      const manager = await getManager();
+      const manager = getManager();
       if (action === "clear") {
         ctx.ui.notify(`Cleared ${clearFinished(manager.view.list())} finished subagents from the dashboard.`, "info");
         return;
