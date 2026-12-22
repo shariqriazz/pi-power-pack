@@ -2,9 +2,18 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { formatDimensionNote, getAgentDir, resizeImage } from "@earendil-works/pi-coding-agent";
+import { formatDimensionNote, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { Api, ImageContent, Model, TextContent, Usage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import {
+  PROVIDER_FORMATS,
+  baseMime,
+  fitImage,
+  loadSharp,
+  orientedSize,
+  readFileChecked,
+  type ImageLimits,
+} from "../shared/image-io.ts";
 
 /**
  * Optional helper models for media. Each part is enabled on its own in
@@ -65,25 +74,34 @@ function boundedNumber(value: unknown, min: number, max: number, fallback: numbe
   return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
 }
 
-export function loadConfig(file = configPath()): MediaUnderstandingConfig {
+function loadConfigWithError(file = configPath()): { config: MediaUnderstandingConfig; error?: string } {
   try {
-    if (!fs.existsSync(file)) return structuredClone(DEFAULT_CONFIG);
+    if (!fs.existsSync(file)) return { config: structuredClone(DEFAULT_CONFIG) };
     const raw = JSON.parse(fs.readFileSync(file, "utf8")) as any;
     return {
-      images: {
-        ...parseChoice(raw.images),
-        describeOnArrival: DESCRIBE_MODES.includes(raw.images?.describeOnArrival)
-          ? raw.images.describeOnArrival
-          : "off",
+      config: {
+        images: {
+          ...parseChoice(raw.images),
+          describeOnArrival: DESCRIBE_MODES.includes(raw.images?.describeOnArrival)
+            ? raw.images.describeOnArrival
+            : "off",
+        },
+        video: parseChoice(raw.video),
+        audio: parseChoice(raw.audio),
+        maxFileMB: boundedNumber(raw.maxFileMB, 1, 500, DEFAULT_CONFIG.maxFileMB),
+        maxViewsPerImage: Math.round(boundedNumber(raw.maxViewsPerImage, 0, 1000, DEFAULT_CONFIG.maxViewsPerImage)),
       },
-      video: parseChoice(raw.video),
-      audio: parseChoice(raw.audio),
-      maxFileMB: boundedNumber(raw.maxFileMB, 1, 500, DEFAULT_CONFIG.maxFileMB),
-      maxViewsPerImage: Math.round(boundedNumber(raw.maxViewsPerImage, 0, 1000, DEFAULT_CONFIG.maxViewsPerImage)),
     };
-  } catch {
-    return structuredClone(DEFAULT_CONFIG);
+  } catch (error) {
+    return {
+      config: structuredClone(DEFAULT_CONFIG),
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
+}
+
+export function loadConfig(file = configPath()): MediaUnderstandingConfig {
+  return loadConfigWithError(file).config;
 }
 
 const IMAGE_PROMPT = [
@@ -105,8 +123,17 @@ const DESCRIBE_CONCURRENCY = 4;
 const MEDIA_TIMEOUT_MS = 300_000;
 const MAX_ANSWER_TOKENS = 8_000;
 const STORE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
-const VIEW_FALLBACK_RESIZE = { maxWidth: 1568, maxHeight: 1568, maxBytes: 1_000_000 };
+const VIEW_FALLBACK_RESIZE: ImageLimits = { maxWidth: 1568, maxHeight: 1568, maxBytes: 1_000_000 };
 const OWN_TOOLS = new Set(["ask_image", "view_image", "ask_video", "ask_audio"]);
+
+function limitsFor(model: Pick<Model<Api>, "inputLimits"> | undefined): ImageLimits {
+  const resize = model?.inputLimits?.images?.resize;
+  return {
+    maxWidth: resize?.maxWidth ?? VIEW_FALLBACK_RESIZE.maxWidth,
+    maxHeight: resize?.maxHeight ?? VIEW_FALLBACK_RESIZE.maxHeight,
+    maxBytes: resize?.maxBytes ?? VIEW_FALLBACK_RESIZE.maxBytes,
+  };
+}
 
 const IMAGE_MIME: Record<string, string> = {
   png: "image/png",
@@ -115,8 +142,6 @@ const IMAGE_MIME: Record<string, string> = {
   webp: "image/webp",
   gif: "image/gif",
 };
-// Formats every provider accepts; others are converted to PNG before a model sees them.
-const PROVIDER_FORMATS = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 // sharp format names for images it can read that providers do not accept.
 const OTHER_IMAGE_FORMATS: Record<string, string> = { tiff: "image/tiff", heif: "image/avif", svg: "image/svg+xml" };
 const EXTENSION_FOR_MIME: Record<string, string> = {
@@ -159,7 +184,16 @@ function storeImage(image: ImageContent, original?: { bytes: Buffer; extension: 
   const bytes = original?.bytes ?? Buffer.from(image.data, "base64");
   const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 32);
   const file = path.join(dir, `${hash}.${original?.extension ?? EXTENSION_FOR_MIME[image.mimeType] ?? "img"}`);
-  if (!fs.existsSync(file)) fs.writeFileSync(file, bytes, { mode: 0o600 });
+  if (fs.existsSync(file)) {
+    try {
+      const now = new Date();
+      fs.utimesSync(file, now, now);
+    } catch {
+      // Refreshing mtime is best-effort.
+    }
+  } else {
+    fs.writeFileSync(file, bytes, { mode: 0o600 });
+  }
   return file;
 }
 
@@ -175,19 +209,6 @@ function pruneStore(): void {
       // A file removed meanwhile needs no pruning.
     }
   }
-}
-
-function readFileChecked(cwd: string, requested: string, maxFileMB?: number): { file: string; bytes: Buffer } {
-  const file = path.resolve(cwd, requested);
-  if (!fs.existsSync(file)) throw new Error(`File not found: ${file}`);
-  const stat = fs.statSync(file);
-  if (!stat.isFile()) throw new Error(`Not a file: ${file}`);
-  if (maxFileMB && stat.size > maxFileMB * 1024 * 1024) {
-    throw new Error(
-      `${path.basename(file)} is ${(stat.size / 1024 / 1024).toFixed(1)} MB, over the ${maxFileMB} MB limit.`,
-    );
-  }
-  return { file, bytes: fs.readFileSync(file) };
 }
 
 /** Image bytes with their real type, which can differ from the file extension. */
@@ -212,28 +233,6 @@ async function readImageFile(
   return { file, bytes, mimeType };
 }
 
-/** PNG for formats providers reject, so a model never receives an image it cannot read. */
-async function providerSafe(image: ImageContent): Promise<ImageContent> {
-  if (PROVIDER_FORMATS.has(image.mimeType)) return image;
-  const png = await (
-    await loadSharp()
-  )(Buffer.from(image.data, "base64"))
-    .rotate()
-    .png()
-    .toBuffer()
-    .catch(() => undefined);
-  if (!png) {
-    throw new Error(
-      `Cannot convert a ${image.mimeType} image for the model. iPhone HEIC photos need converting first.`,
-    );
-  }
-  return { type: "image", data: png.toString("base64"), mimeType: "image/png" };
-}
-
-type Sharp = typeof import("sharp").default;
-let sharpModule: Promise<Sharp> | undefined;
-const loadSharp = (): Promise<Sharp> => (sharpModule ??= import("sharp").then((module) => module.default));
-
 const regionSchema = Type.Optional(
   Type.Array(Type.Integer({ minimum: 0 }), {
     minItems: 4,
@@ -250,9 +249,9 @@ export async function cropImage(
 ): Promise<{ image: ImageContent; width: number; height: number; note: string }> {
   const sharp = await loadSharp();
   const meta = await sharp(bytes).metadata();
-  const swapped = (meta.orientation ?? 1) >= 5;
-  let fullWidth = swapped ? meta.height : meta.width;
-  let fullHeight = swapped ? meta.width : meta.height;
+  const dims = orientedSize(meta);
+  let fullWidth = dims?.width;
+  let fullHeight = dims?.height;
   let source = sharp(bytes).rotate();
   if (!fullWidth || !fullHeight) {
     // Rare inputs without header dimensions fall back to raw pixels (still skipping full-frame PNG encode).
@@ -297,27 +296,30 @@ function responsesUsage(model: Model<Api>, raw: any): Usage | undefined {
   const output = typeof raw.output_tokens === "number" ? raw.output_tokens : 0;
   const cacheRead =
     typeof raw.input_tokens_details?.cached_tokens === "number" ? raw.input_tokens_details.cached_tokens : 0;
+  const cacheWrite =
+    typeof raw.input_tokens_details?.cache_write_tokens === "number" ? raw.input_tokens_details.cache_write_tokens : 0;
   const reasoning =
     typeof raw.output_tokens_details?.reasoning_tokens === "number" ? raw.output_tokens_details.reasoning_tokens : 0;
   const totalTokens = typeof raw.total_tokens === "number" ? raw.total_tokens : input + output;
   if (totalTokens <= 0) return undefined;
-  const uncachedInput = Math.max(0, input - cacheRead);
+  const uncachedInput = Math.max(0, input - cacheRead - cacheWrite);
   const inputCost = (uncachedInput / 1_000_000) * (model.cost?.input ?? 0);
   const outputCost = (output / 1_000_000) * (model.cost?.output ?? 0);
   const cacheReadCost = (cacheRead / 1_000_000) * (model.cost?.cacheRead ?? 0);
+  const cacheWriteCost = (cacheWrite / 1_000_000) * (model.cost?.cacheWrite ?? 0);
   return {
     input: uncachedInput,
     output,
     cacheRead,
-    cacheWrite: 0,
+    cacheWrite,
     ...(reasoning > 0 ? { reasoning } : {}),
     totalTokens,
     cost: {
       input: inputCost,
       output: outputCost,
       cacheRead: cacheReadCost,
-      cacheWrite: 0,
-      total: inputCost + outputCost + cacheReadCost,
+      cacheWrite: cacheWriteCost,
+      total: inputCost + outputCost + cacheReadCost + cacheWriteCost,
     },
   };
 }
@@ -334,13 +336,24 @@ export async function askVisionModel(
   if (!model.input.includes("image")) throw new Error(`Model "${choice.model}" does not accept images.`);
   // Attachments arrive before Pi resizes them, and saved originals are full size; fit the copy sent to the
   // helper within its own image limits so large photos are not rejected or uploaded at full size.
-  const readable = await providerSafe(image);
-  const fitted = await resizeImage(
-    Buffer.from(readable.data, "base64"),
-    readable.mimeType,
-    model.inputLimits?.images?.resize ?? VIEW_FALLBACK_RESIZE,
-  ).catch(() => null);
-  const sent: ImageContent = fitted ? { type: "image", data: fitted.data, mimeType: fitted.mimeType } : readable;
+  const limits = limitsFor(model);
+  const fitted = await fitImage(Buffer.from(image.data, "base64"), limits, {
+    format: "provider",
+    sourceMimeType: image.mimeType,
+    allowWebp: true,
+  }).catch(() => null);
+  let sent: ImageContent;
+  if (fitted) {
+    sent = { type: "image", data: fitted.data, mimeType: fitted.mimeType };
+  } else if (PROVIDER_FORMATS.has(baseMime(image.mimeType)) && image.data.length < limits.maxBytes) {
+    sent = image;
+  } else if (!PROVIDER_FORMATS.has(baseMime(image.mimeType))) {
+    throw new Error(
+      `Cannot convert a ${image.mimeType} image for the model. iPhone HEIC photos need converting first.`,
+    );
+  } else {
+    throw new Error(`Image could not be fitted under the ${Math.round(limits.maxBytes / 1024)} KB image limit.`);
+  }
   const timeout = AbortSignal.timeout(DESCRIBE_TIMEOUT_MS);
   const options: Record<string, unknown> = {
     maxTokens: Math.min(MAX_ANSWER_TOKENS, model.maxTokens || MAX_ANSWER_TOKENS),
@@ -433,6 +446,17 @@ export async function askMediaModel(
   }
   const usage = responsesUsage(model, body?.usage);
   if (usage) onUsage?.(model, usage);
+  if (body?.status === "failed" || body?.error) {
+    const detail =
+      typeof body?.error?.message === "string"
+        ? body.error.message
+        : typeof body?.error === "string"
+          ? body.error
+          : body?.error
+            ? JSON.stringify(body.error).slice(0, 300)
+            : "request failed";
+    throw new Error(`The ${kind} model failed: ${detail}`);
+  }
   const text = (body?.output ?? [])
     .flatMap((item: any) => item?.content ?? [])
     .filter((part: any) => part?.type === "output_text" && typeof part.text === "string")
@@ -468,7 +492,19 @@ function excerpt(text: string, limit: number): string {
 }
 
 export default function mediaUnderstanding(pi: ExtensionAPI) {
-  const config = loadConfig();
+  const { config, error: configError } = loadConfigWithError();
+  let configErrorNotified = false;
+  if (configError) {
+    pi.on("session_start", (_event, ctx) => {
+      if (configErrorNotified || !ctx.hasUI) return;
+      configErrorNotified = true;
+      ctx.ui.notify(
+        `Media Understanding: failed to parse ${configPath()} (${configError}); using defaults.`,
+        "warning",
+      );
+    });
+    return;
+  }
   const { images, video, audio } = config;
   const describe = images.describeOnArrival !== "off" && images.model !== "";
   const askImage = images.enabled && images.model !== "";
@@ -531,8 +567,8 @@ export default function mediaUnderstanding(pi: ExtensionAPI) {
       original?: { bytes: Buffer; extension: string },
     ): Promise<Array<{ image: ImageContent; text?: string }>> =>
       mapLimited(list, DESCRIBE_CONCURRENCY, async (image) => {
+        if (ctx.signal?.aborted) return { image };
         try {
-          const file = storeImage(image, list.length === 1 ? original : undefined);
           const description = await askVisionModel(
             ctx,
             images,
@@ -541,9 +577,10 @@ export default function mediaUnderstanding(pi: ExtensionAPI) {
             ctx.signal,
             recordUsage("describe image"),
           );
+          const file = storeImage(image, list.length === 1 ? original : undefined);
           return { image, text: descriptionBlock(images.model, file, description, followUpTools) };
         } catch (error) {
-          if (ctx.signal?.aborted) throw error;
+          if (ctx.signal?.aborted) return { image };
           if (ctx.hasUI)
             ctx.ui.notify(`Image left as is: ${error instanceof Error ? error.message : String(error)}`, "warning");
           return { image };
@@ -576,7 +613,8 @@ export default function mediaUnderstanding(pi: ExtensionAPI) {
       const requested = event.toolName === "read" ? event.input.path : undefined;
       if (typeof requested === "string" && IMAGE_MIME[extensionOf(requested)]) {
         try {
-          original = { bytes: fs.readFileSync(path.resolve(ctx.cwd, requested)), extension: extensionOf(requested) };
+          const loaded = readFileChecked(ctx.cwd, requested, config.maxFileMB);
+          original = { bytes: loaded.bytes, extension: extensionOf(loaded.file) };
         } catch {
           original = undefined;
         }
@@ -638,29 +676,28 @@ export default function mediaUnderstanding(pi: ExtensionAPI) {
           mimeType = crop.image.mimeType;
           notes.push(crop.note);
         } else {
-          const readable = await providerSafe({
-            type: "image",
-            data: source.bytes.toString("base64"),
-            mimeType: source.mimeType,
-          });
-          bytes = Buffer.from(readable.data, "base64");
-          mimeType = readable.mimeType;
+          bytes = source.bytes;
+          mimeType = source.mimeType;
         }
-        const resized = await resizeImage(
-          bytes,
-          mimeType,
-          ctx.model?.inputLimits?.images?.resize ?? VIEW_FALLBACK_RESIZE,
-        );
-        const shown: ImageContent = resized
-          ? { type: "image", data: resized.data, mimeType: resized.mimeType }
-          : { type: "image", data: bytes.toString("base64"), mimeType };
-        const dimensionNote = resized ? formatDimensionNote(resized) : undefined;
+        const limits = limitsFor(ctx.model);
+        const fitted = await fitImage(bytes, limits, {
+          format: "provider",
+          sourceMimeType: mimeType,
+          allowWebp: true,
+        });
+        if (!fitted) {
+          throw new Error(
+            `Image ${params.path} could not be fitted under the ${Math.round(limits.maxBytes / 1024)} KB image limit.`,
+          );
+        }
+        const shown: ImageContent = { type: "image", data: fitted.data, mimeType: fitted.mimeType };
+        const dimensionNote = formatDimensionNote(fitted);
         if (dimensionNote) notes.push(dimensionNote);
         // Only a view that succeeded counts toward the repeat cap.
         views.set(key, count);
         return {
           content: [{ type: "text", text: [`Image ${params.path}:`, ...notes].join("\n") }, shown],
-          details: { path: params.path, region: params.region, width: resized?.width, height: resized?.height },
+          details: { path: params.path, region: params.region, width: fitted.width, height: fitted.height },
         };
       },
     });
@@ -719,27 +756,23 @@ export default function mediaUnderstanding(pi: ExtensionAPI) {
         question: Type.String({ description: "What to find out." }),
       }),
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        const file = path.resolve(ctx.cwd, params.path);
-        if (!fs.existsSync(file)) throw new Error(`File not found: ${file}`);
-        if (!fs.statSync(file).isFile()) throw new Error(`Not a file: ${file}`);
-        const extension = extensionOf(file);
-        const mimeType = formats[extension];
-        if (!mimeType) {
-          throw new Error(
-            `Unsupported ${kind} format ".${extension}". Supported: ${Object.keys(formats).join(", ")}. Convert with ffmpeg first.`,
-          );
-        }
-        const size = fs.statSync(file).size;
-        if (size > config.maxFileMB * 1024 * 1024) {
-          throw new Error(
-            `${path.basename(file)} is ${(size / 1024 / 1024).toFixed(1)} MB, over the ${config.maxFileMB} MB limit. Trim or compress it with ffmpeg and ask about the smaller file.`,
-          );
-        }
+        const { file, bytes, size } = readFileChecked(ctx.cwd, params.path, config.maxFileMB, {
+          validateFile: (resolved) => {
+            const extension = extensionOf(resolved);
+            if (!formats[extension]) {
+              throw new Error(
+                `Unsupported ${kind} format ".${extension}". Supported: ${Object.keys(formats).join(", ")}. Convert with ffmpeg first.`,
+              );
+            }
+          },
+          overLimitHint: "Trim or compress it with ffmpeg and ask about the smaller file.",
+        });
+        const mimeType = formats[extensionOf(file)]!;
         const answer = await askMediaModel(
           ctx,
           choice,
           kind,
-          { name: path.basename(file), bytes: fs.readFileSync(file), mimeType },
+          { name: path.basename(file), bytes, mimeType },
           params.question,
           signal,
           recordUsage(`ask_${kind} ${path.basename(file)}`),

@@ -317,3 +317,141 @@ test("formats developer search output with matched passages and untrusted header
   assert.match(output, /The client treats 429 as terminal\./);
   assert.match(output, /https:\/\/github\.com\/sidekiq\/sidekiq\/issues\/1471/);
 });
+
+test("retries 502/503/504/429 HTML gateway errors and falls back to HTTP status on final failure", async () => {
+  let calls = 0;
+  const recovered = await firecrawlRequest(
+    "search",
+    { query: "test", timeout: 5_000 },
+    { apiKey: "custom-secret-token-99", apiUrl: "https://api.firecrawl.dev", source: "environment" },
+    undefined,
+    async () => {
+      calls++;
+      if (calls === 1) {
+        return new Response("<html><body>502 Bad Gateway</body></html>", {
+          status: 502,
+          headers: { "content-type": "text/html", "retry-after": "0" },
+        });
+      }
+      if (calls === 2) {
+        return new Response("<html><body>Rate Limited</body></html>", {
+          status: 429,
+          headers: { "content-type": "text/html", "retry-after": "0" },
+        });
+      }
+      return new Response(JSON.stringify({ success: true, data: { web: [] } }), { status: 200 });
+    },
+  );
+  assert.equal(calls, 3);
+  assert.equal(recovered.success, true);
+
+  let failCalls = 0;
+  await assert.rejects(
+    firecrawlRequest(
+      "search",
+      { query: "test", timeout: 5_000 },
+      { apiKey: "custom-secret-token-99", apiUrl: "https://api.firecrawl.dev", source: "environment" },
+      undefined,
+      async () => {
+        failCalls++;
+        return new Response("<html><body>502 Bad Gateway</body></html>", {
+          status: 502,
+          headers: { "content-type": "text/html", "retry-after": "0" },
+        });
+      },
+    ),
+    /Firecrawl search failed: HTTP 502/,
+  );
+  assert.equal(failCalls, 3);
+});
+
+test("redacts non-fc apiKey and fc-* keys from error responses", async () => {
+  await assert.rejects(
+    firecrawlRequest(
+      "scrape",
+      { url: "https://example.com", timeout: 5_000 },
+      { apiKey: "my-custom-key-12345", apiUrl: "https://api.firecrawl.dev", source: "environment" },
+      undefined,
+      async () =>
+        new Response(JSON.stringify({ error: "Invalid credentials my-custom-key-12345 and fc-otherSecret1234" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+    ),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.doesNotMatch(err.message, /my-custom-key-12345/);
+      assert.doesNotMatch(err.message, /fc-otherSecret1234/);
+      assert.match(err.message, /\[redacted\]/);
+      return true;
+    },
+  );
+});
+
+test("parses .env quoted values with trailing comments and preserves embedded #", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-firecrawl-dotenv-"));
+  try {
+    await writeFile(
+      join(dir, ".env"),
+      [
+        'FIRECRAWL_API_KEY="fc-quoted#inside" # trailing comment',
+        "FIRECRAWL_API_URL='https://api.example.com/v2' # url comment",
+      ].join("\n"),
+    );
+    const config = resolveFirecrawlConfig({ env: {}, home: dir, agentDir: dir, platform: "linux" });
+    assert.equal(config.source, "pi-env");
+    assert.equal(config.apiKey, "fc-quoted#inside");
+    assert.equal(config.apiUrl, "https://api.example.com/v2");
+
+    await writeFile(join(dir, ".env"), "export FIRECRAWL_API_KEY=fc-unquoted # inline comment\n");
+    const unquoted = resolveFirecrawlConfig({ env: {}, home: dir, agentDir: dir, platform: "linux" });
+    assert.equal(unquoted.apiKey, "fc-unquoted");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("extracts .text from object highlight entries without [object Object]", async () => {
+  const output = await formatScrapeOutput(
+    {
+      data: {
+        metadata: { title: "Guide", url: "https://example.com/guide", statusCode: 200 },
+        highlights: [{ text: "First highlight." }, "Second highlight.", { text: "   " }],
+      },
+    },
+    "highlights",
+  );
+  assert.match(output, /First highlight\.\n\nSecond highlight\./);
+  assert.doesNotMatch(output, /\[object Object\]/);
+});
+
+test("property: arbitrary chunk splits reassemble UTF-8 JSON and enforce the 25 MiB cap", async () => {
+  const payload = JSON.stringify({ success: true, data: { text: "café 🚀 ".repeat(200) } });
+  const encoded = new TextEncoder().encode(payload);
+  let seed = 0x1337c0de;
+  const next = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed;
+  };
+  for (let trial = 0; trial < 10; trial++) {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let offset = 0;
+        while (offset < encoded.byteLength) {
+          const size = 1 + (next() % 19);
+          controller.enqueue(encoded.subarray(offset, Math.min(encoded.byteLength, offset + size)));
+          offset += size;
+        }
+        controller.close();
+      },
+    });
+    const parsed = await firecrawlRequest(
+      "search",
+      { query: "chunks", timeout: 5_000 },
+      { apiKey: "fc-chunk-test", apiUrl: "https://api.firecrawl.dev", source: "environment" },
+      undefined,
+      async () => new Response(stream, { status: 200 }),
+    );
+    assert.deepEqual(parsed, JSON.parse(payload));
+  }
+});

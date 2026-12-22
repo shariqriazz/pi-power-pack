@@ -3,7 +3,7 @@ import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
-import type { Readable } from "node:stream";
+import { Transform, type Readable } from "node:stream";
 import zlib from "node:zlib";
 import { NodeHtmlMarkdown } from "node-html-markdown";
 import { parse as parseHtml } from "node-html-parser";
@@ -195,41 +195,66 @@ function header(res: http.IncomingMessage, name: string): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
-function decodedBody(res: http.IncomingMessage): Readable {
+function createDecoder(res: http.IncomingMessage) {
   const encoding = header(res, "content-encoding")?.trim().toLowerCase();
-  const decoder =
-    encoding === "gzip" || encoding === "x-gzip"
-      ? zlib.createGunzip()
-      : encoding === "deflate"
-        ? zlib.createInflate()
-        : encoding === "br"
-          ? zlib.createBrotliDecompress()
-          : undefined;
-  if (!decoder) return res;
-  res.on("error", (error) => decoder.destroy(error));
-  return res.pipe(decoder);
+  return encoding === "gzip" || encoding === "x-gzip"
+    ? zlib.createGunzip()
+    : encoding === "deflate"
+      ? zlib.createInflate()
+      : encoding === "br"
+        ? zlib.createBrotliDecompress()
+        : undefined;
 }
 
-/** Read at most maxBytes of decoded output, then stop the transfer. */
+/** Read at most maxBytes of decoded output (and cap compressed wire bytes), then stop the transfer. */
 function readBounded(res: http.IncomingMessage, maxBytes: number): Promise<{ bytes: Uint8Array; truncated: boolean }> {
   return new Promise((resolve, reject) => {
-    const body = decodedBody(res);
+    const maxWireBytes = Math.max(maxBytes * 2, HARD_MAX_BYTES);
+    const decoder = createDecoder(res);
+    let meter: Transform | undefined;
+    let body: Readable = res;
     const chunks: Buffer[] = [];
     let total = 0;
+    let wireBytes = 0;
     let finished = false;
+    const destroyAll = () => {
+      res.destroy();
+      meter?.destroy();
+      decoder?.destroy();
+    };
     const finish = (truncated: boolean) => {
       if (finished) return;
       finished = true;
       resolve({ bytes: new Uint8Array(Buffer.concat(chunks, total)), truncated });
     };
+    const fail = (error: unknown) => {
+      if (finished) return;
+      finished = true;
+      destroyAll();
+      reject(error);
+    };
+    if (decoder) {
+      meter = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          wireBytes += chunk.byteLength;
+          if (wireBytes > maxWireBytes) {
+            callback(new Error(`Response too large: compressed body exceeds ${maxWireBytes} bytes`));
+            return;
+          }
+          callback(null, chunk);
+        },
+      });
+      res.on("error", fail);
+      meter.on("error", fail);
+      body = res.pipe(meter).pipe(decoder);
+    }
     body.on("data", (chunk: Buffer) => {
       if (finished) return;
       const remaining = maxBytes - total;
       if (chunk.byteLength > remaining) {
         if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
         total = maxBytes;
-        res.destroy();
-        body.destroy();
+        destroyAll();
         finish(true);
         return;
       }
@@ -237,12 +262,7 @@ function readBounded(res: http.IncomingMessage, maxBytes: number): Promise<{ byt
       total += chunk.byteLength;
     });
     body.on("end", () => finish(false));
-    body.on("error", (error) => {
-      if (!finished) {
-        finished = true;
-        reject(error);
-      }
-    });
+    body.on("error", fail);
   });
 }
 
@@ -286,6 +306,7 @@ function request(
     const req = transport.request(
       url,
       {
+        agent: false,
         method: "GET",
         headers: { ...headers, "Accept-Encoding": "gzip, deflate, br", ...(cookie ? { Cookie: cookie } : {}) },
         lookup: guardedLookup(allowPrivate),
@@ -309,9 +330,14 @@ function request(
           return;
         }
         const declared = Number.parseInt(header(res, "content-length") ?? "", 10);
-        if (Number.isFinite(declared) && declared > maxBytes && !header(res, "content-encoding")) {
+        const maxWireBytes = Math.max(maxBytes * 2, HARD_MAX_BYTES);
+        if (Number.isFinite(declared) && declared > (header(res, "content-encoding") ? maxWireBytes : maxBytes)) {
           res.destroy();
-          return reject(new Error(`Response too large: content-length ${declared} exceeds ${maxBytes} bytes`));
+          return reject(
+            new Error(
+              `Response too large: content-length ${declared} exceeds ${header(res, "content-encoding") ? maxWireBytes : maxBytes} bytes`,
+            ),
+          );
         }
         readBounded(res, maxBytes).then(
           ({ bytes, truncated }) =>
@@ -377,9 +403,14 @@ export function decodeBody(bytes: Uint8Array, contentType: string): string {
   else if (bytes[0] === 0xfe && bytes[1] === 0xff) label = "utf-16be";
   else {
     const declared = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(contentType)?.[1];
-    const head = Buffer.from(bytes.subarray(0, 4096)).toString("latin1");
-    const meta = /<meta[^>]+charset\s*=\s*["']?([\w:.-]+)/i.exec(head)?.[1];
-    label = declared ?? meta ?? "utf-8";
+    if (declared) {
+      label = declared;
+    } else {
+      const head = Buffer.from(bytes.subarray(0, 4096)).toString("latin1");
+      if (isHtml(contentType, head)) {
+        label = /<meta[^>]+charset\s*=\s*["']?([\w:.-]+)/i.exec(head)?.[1] ?? "utf-8";
+      }
+    }
   }
   try {
     return new TextDecoder(label, { fatal: false }).decode(bytes);
@@ -420,7 +451,12 @@ export function htmlToMarkdown(html: string, baseUrl: string): string {
     .join("\n");
   // A fence longer than any backtick run inside code blocks keeps them intact.
   const codeFence = "`".repeat(Math.max(3, longestBacktickRun(preText) + 1));
-  return NodeHtmlMarkdown.translate(root.toString(), { codeFence }).trim();
+  try {
+    return NodeHtmlMarkdown.translate(root.toString(), { codeFence }).trim();
+  } catch (error) {
+    if (error instanceof RangeError) return root.structuredText.trim();
+    throw error;
+  }
 }
 
 export function htmlToText(html: string, baseUrl: string): string {

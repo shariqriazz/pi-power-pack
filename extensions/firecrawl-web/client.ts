@@ -201,8 +201,12 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function redactSecrets(text: string): string {
-  return text.replace(/fc-[A-Za-z0-9_-]{8,}/g, "[redacted]");
+function redactSecrets(text: string, apiKey?: string): string {
+  let redacted = text.replace(/fc-[A-Za-z0-9_-]{8,}/g, "[redacted]");
+  if (apiKey && apiKey.length >= 6) {
+    redacted = redacted.replaceAll(apiKey, "[redacted]");
+  }
+  return redacted;
 }
 
 async function readResponseBounded(response: Response): Promise<Uint8Array> {
@@ -268,25 +272,39 @@ export async function firecrawlRequest(
         timeout.abort(new Error("Firecrawl response exceeded 25 MiB."));
         throw new Error("Firecrawl response exceeded 25 MiB.");
       }
-      const bytes = await readResponseBounded(response);
-      const text = new TextDecoder().decode(bytes);
-      let payload: unknown;
-      try {
-        payload = text ? JSON.parse(text) : {};
-      } catch {
-        throw new Error(`Firecrawl returned invalid JSON (HTTP ${response.status}).`);
-      }
 
-      if (response.ok) return payload as Record<string, unknown>;
       const retryable = response.status === 429 || response.status >= 500;
       if (retryable && attempt < RETRY_DELAYS_MS.length) {
+        await response.body?.cancel().catch(() => undefined);
+        clearTimeout(timer);
         await delay(retryAfterMs(response.headers.get("retry-after")) ?? RETRY_DELAYS_MS[attempt], signal);
         continue;
       }
-      const record = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+
+      const bytes = await readResponseBounded(response);
+      clearTimeout(timer);
+      const text = new TextDecoder().decode(bytes);
+      if (response.ok) {
+        try {
+          return (text ? JSON.parse(text) : {}) as Record<string, unknown>;
+        } catch {
+          throw new Error(`Firecrawl returned invalid JSON (HTTP ${response.status}).`);
+        }
+      }
+
+      let record: Record<string, unknown> = {};
+      if (text) {
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === "object") record = parsed as Record<string, unknown>;
+        } catch {
+          // Best-effort JSON error extraction; fall back to HTTP status for non-JSON error pages.
+        }
+      }
       const message = typeof record.error === "string" ? record.error : `HTTP ${response.status}`;
-      throw new Error(`Firecrawl ${endpoint} failed: ${redactSecrets(message).slice(0, 1_000)}`);
+      throw new Error(`Firecrawl ${endpoint} failed: ${redactSecrets(message, config.apiKey).slice(0, 1_000)}`);
     } catch (error) {
+      clearTimeout(timer);
       if (signal?.aborted) throw new Error(`Firecrawl ${endpoint} cancelled.`);
       if (timeout.signal.aborted) throw timeout.signal.reason;
       lastError = error;

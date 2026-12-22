@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import zlib from "node:zlib";
-import webFetchExtension, { ALLOW_PRIVATE_ENV, isBlockedAddress } from "./index.ts";
+import webFetchExtension, { ALLOW_PRIVATE_ENV, decodeBody, htmlToMarkdown, isBlockedAddress } from "./index.ts";
 
 function registeredTool() {
   let tool: any;
@@ -289,6 +289,115 @@ test("large responses are head-truncated for model context and saved to a privat
       } finally {
         rmSync(result.details.artifactPath, { force: true });
       }
+    },
+  );
+});
+
+test("primed http.globalAgent keep-alive socket on localhost does not bypass SSRF guard", async () => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain", Connection: "keep-alive" });
+    res.end("private-secret");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const previous = process.env[ALLOW_PRIVATE_ENV];
+  try {
+    // Prime http.globalAgent with an idle keep-alive socket to localhost:<port>.
+    await new Promise<void>((resolve, reject) => {
+      const req = http.get(`http://localhost:${port}/prime`, { agent: http.globalAgent }, (res) => {
+        res.resume();
+        res.on("end", resolve);
+      });
+      req.on("error", reject);
+    });
+    delete process.env[ALLOW_PRIVATE_ENV];
+    await assert.rejects(
+      registeredTool().execute("ssrf-keepalive", { url: `http://localhost:${port}/secret` }),
+      /local or private network address/,
+    );
+  } finally {
+    if (previous === undefined) delete process.env[ALLOW_PRIVATE_ENV];
+    else process.env[ALLOW_PRIVATE_ENV] = previous;
+    http.globalAgent.destroy();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("decodeBody sniffs meta charset only for HTML, and htmlToMarkdown survives deep nesting", () => {
+  const jsonBytes = Buffer.from('{"html":"<meta charset=windows-1252>","word":"café"}', "utf8");
+  assert.equal(decodeBody(jsonBytes, "application/json"), '{"html":"<meta charset=windows-1252>","word":"café"}');
+  assert.equal(decodeBody(jsonBytes, "text/markdown"), '{"html":"<meta charset=windows-1252>","word":"café"}');
+  assert.equal(decodeBody(jsonBytes, "text/plain"), '{"html":"<meta charset=windows-1252>","word":"café"}');
+
+  // Actual HTML (or HTML-sniffed text/plain) still honors <meta charset>.
+  const htmlWin1252 = Buffer.concat([
+    Buffer.from("<!doctype html><html><head><meta charset=windows-1252></head><body>", "ascii"),
+    Buffer.from([0x63, 0x61, 0x66, 0xe9]),
+    Buffer.from("</body></html>", "ascii"),
+  ]);
+  assert.match(decodeBody(htmlWin1252, "text/html"), /café/);
+  assert.match(decodeBody(htmlWin1252, "text/plain"), /café/);
+
+  // Deeply nested HTML falls back cleanly instead of throwing RangeError.
+  const nested = `${"<div>".repeat(2000)}deep payload${"</div>".repeat(2000)}`;
+  assert.match(htmlToMarkdown(nested, "https://example.com"), /deep payload/);
+});
+
+test("redirect cookie jar isolates hosts, enforces Secure on HTTP, and clears max-age=0", async () => {
+  const seen: Array<{ path: string; cookie: string | undefined }> = [];
+  await withServer(
+    (req, res) => {
+      seen.push({ path: req.url ?? "", cookie: req.headers.cookie });
+      if (req.url === "/step1") {
+        res.writeHead(302, {
+          Location: "/step2",
+          "Set-Cookie": ["sid=abc; Path=/", "sec=topsecret; Secure", "tmp=1"],
+        });
+        res.end();
+        return;
+      }
+      if (req.url === "/step2") {
+        const port = (req.socket.localPort ?? 0).toString();
+        res.writeHead(302, {
+          Location: `http://localhost:${port}/step3`,
+          "Set-Cookie": ["tmp=gone; Max-Age=0"],
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("ok");
+    },
+    async (base) => {
+      const result = await registeredTool().execute("cookies", { url: `${base}/step1` });
+      assert.equal(body(result), "ok");
+      assert.equal(seen.length, 3);
+      assert.equal(seen[1]!.path, "/step2");
+      assert.match(seen[1]!.cookie ?? "", /\bsid=abc\b/);
+      assert.match(seen[1]!.cookie ?? "", /\btmp=1\b/);
+      assert.doesNotMatch(seen[1]!.cookie ?? "", /\bsec=/, "Secure cookies never travel over plain HTTP");
+      assert.equal(seen[2]!.path, "/step3");
+      assert.equal(seen[2]!.cookie, undefined, "cookies stay host-only across redirect hosts");
+    },
+  );
+});
+
+test("compressed responses reject oversized wire payloads", async () => {
+  await withServer(
+    (_req, res) => {
+      res.writeHead(200, {
+        "Content-Type": "text/plain",
+        "Content-Encoding": "gzip",
+        "Content-Length": String(30 * 1024 * 1024),
+      });
+      res.write(zlib.gzipSync("x"));
+    },
+    async (base) => {
+      await assert.rejects(
+        registeredTool().execute("big-gz", { url: `${base}/big-gz`, maxBytes: 4096 }),
+        /Response too large/,
+      );
     },
   );
 });

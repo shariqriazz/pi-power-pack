@@ -33,8 +33,12 @@ function parseEnvFile(file: string): Record<string, string> {
     const match = trimmed.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
     if (!match) continue;
     let value = match[2].trim();
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1);
+    const doubleQuoted = value.match(/^"([^"]*)"(?:\s+#.*)?$/);
+    const singleQuoted = value.match(/^'([^']*)'(?:\s+#.*)?$/);
+    if (doubleQuoted) {
+      value = doubleQuoted[1]!;
+    } else if (singleQuoted) {
+      value = singleQuoted[1]!;
     } else {
       value = value.replace(/\s+#.*$/, "");
     }

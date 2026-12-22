@@ -4,6 +4,16 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { formatDimensionNote, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ImageContent } from "@earendil-works/pi-ai";
+import {
+  PROVIDER_FORMATS,
+  base64Length,
+  baseMime,
+  fitImage,
+  loadSharp,
+  orientedSize,
+  readFileChecked,
+  type ImageLimits,
+} from "../shared/image-io.ts";
 
 /**
  * Re-encodes images as lossy WebP when they enter the conversation. Each image
@@ -34,9 +44,9 @@ export function configPath(): string {
   return path.join(getAgentDir(), "webp-images.json");
 }
 
-export function loadConfig(file = configPath()): WebpImagesConfig {
+function loadConfigWithError(file = configPath()): { config: WebpImagesConfig; error?: string } {
   try {
-    if (!fs.existsSync(file)) return { ...DEFAULT_CONFIG };
+    if (!fs.existsSync(file)) return { config: { ...DEFAULT_CONFIG } };
     const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<WebpImagesConfig>;
     const quality =
       typeof raw.quality === "number" && Number.isFinite(raw.quality)
@@ -45,47 +55,35 @@ export function loadConfig(file = configPath()): WebpImagesConfig {
     const webpModels = Array.isArray(raw.webpModels)
       ? raw.webpModels.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
       : DEFAULT_CONFIG.webpModels;
-    return { enabled: raw.enabled === true, quality, webpModels: webpModels.map((entry) => entry.trim()) };
-  } catch {
-    return { ...DEFAULT_CONFIG };
+    return {
+      config: { enabled: raw.enabled === true, quality, webpModels: webpModels.map((entry) => entry.trim()) },
+    };
+  } catch (error) {
+    return {
+      config: { ...DEFAULT_CONFIG },
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
-/** Pi's built-in limits when the model catalog sets none (utils/image-resize-core.ts). */
-const PI_DEFAULT_LIMITS = { maxWidth: 2000, maxHeight: 2000, maxBytes: 4.5 * 1024 * 1024 };
-// Formats every provider accepts. GIFs may be animated, and WebP output keeps only the first frame, so they stay.
-const PROVIDER_FORMATS = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
-const IMAGE_FILE = /\.(png|jpe?g|webp)$/i;
-const FALLBACK_JPEG_QUALITY = 90;
-const FALLBACK_CACHE_ENTRIES = 256;
-
-type Sharp = typeof import("sharp").default;
-let sharpModule: Promise<Sharp> | undefined;
-const loadSharp = (): Promise<Sharp> => (sharpModule ??= import("sharp").then((module) => module.default));
-
-interface Limits {
-  maxWidth: number;
-  maxHeight: number;
-  maxBytes: number;
+export function loadConfig(file = configPath()): WebpImagesConfig {
+  return loadConfigWithError(file).config;
 }
 
-function limitsFor(ctx: Pick<ExtensionContext, "model">): Limits {
+/** Pi's built-in limits when the model catalog sets none (utils/image-resize-core.ts). */
+const PI_DEFAULT_LIMITS: ImageLimits = { maxWidth: 2000, maxHeight: 2000, maxBytes: 4.5 * 1024 * 1024 };
+const IMAGE_FILE = /\.(png|jpe?g|webp|tiff?|avif|svg)$/i;
+const SOURCE_MAX_FILE_MB = 50;
+const FALLBACK_CACHE_ENTRIES = 256;
+const FALLBACK_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+
+function limitsFor(ctx: Pick<ExtensionContext, "model">): ImageLimits {
   const resize = ctx.model?.inputLimits?.images?.resize;
   return {
     maxWidth: resize?.maxWidth ?? PI_DEFAULT_LIMITS.maxWidth,
     maxHeight: resize?.maxHeight ?? PI_DEFAULT_LIMITS.maxHeight,
     maxBytes: resize?.maxBytes ?? PI_DEFAULT_LIMITS.maxBytes,
   };
-}
-
-const baseMime = (mimeType: string) => mimeType.split(";")[0]!.trim().toLowerCase();
-const base64Length = (bytes: number) => Math.ceil(bytes / 3) * 4;
-
-/** Width and height as displayed, after the EXIF orientation is applied. */
-function orientedSize(meta: { width?: number; height?: number; orientation?: number }) {
-  if (!meta.width || !meta.height) return undefined;
-  const swapped = (meta.orientation ?? 1) >= 5;
-  return swapped ? { width: meta.height, height: meta.width } : { width: meta.width, height: meta.height };
 }
 
 export interface Converted {
@@ -104,7 +102,7 @@ export interface Converted {
 export async function convertImage(
   image: ImageContent,
   quality: number,
-  limits: Limits,
+  limits: ImageLimits,
   source?: Buffer,
 ): Promise<Converted> {
   const unchanged = { image };
@@ -120,7 +118,7 @@ export async function convertImage(
   const currentSize = orientedSize(currentMeta);
   if (!currentSize) return unchanged;
 
-  let pipeline: import("sharp").Sharp | undefined;
+  let useSource = false;
   if (source) {
     const sourceMeta = await sharp(source)
       .metadata()
@@ -132,46 +130,57 @@ export async function convertImage(
       Math.abs(sourceSize.width / sourceSize.height - currentSize.width / currentSize.height) <
         0.02 * (currentSize.width / currentSize.height)
     ) {
-      pipeline = sharp(source).rotate().resize(currentSize.width, currentSize.height, { fit: "fill" });
+      useSource = true;
     }
   }
+
+  const overLimits =
+    currentSize.width > limits.maxWidth ||
+    currentSize.height > limits.maxHeight ||
+    base64Length(current.length) >= limits.maxBytes;
+
   // Already WebP within the limits: encoding it again would only lose quality.
-  if (
-    !pipeline &&
-    mime === "image/webp" &&
-    currentSize.width <= limits.maxWidth &&
-    currentSize.height <= limits.maxHeight
-  ) {
+  if (!useSource && mime === "image/webp" && !overLimits) {
     return unchanged;
   }
-  pipeline ??= sharp(current)
-    .rotate()
-    .resize({ width: limits.maxWidth, height: limits.maxHeight, fit: "inside", withoutEnlargement: true });
 
-  const { data: webp, info } = await pipeline.webp({ quality }).toBuffer({ resolveWithObject: true });
-  if ((!mustConvert && webp.length >= current.length) || base64Length(webp.length) >= limits.maxBytes) return unchanged;
-  const converted: ImageContent = { type: "image", data: webp.toString("base64"), mimeType: "image/webp" };
+  const exactSize =
+    useSource && currentSize.width <= limits.maxWidth && currentSize.height <= limits.maxHeight
+      ? currentSize
+      : undefined;
+  const fitted = await fitImage(useSource ? source! : current, limits, {
+    format: "webp",
+    quality,
+    stepDown: mustConvert || overLimits,
+    exactSize,
+  });
+  if (!fitted) return unchanged;
+  if (!mustConvert && !overLimits && fitted.bytes >= current.length) return unchanged;
+
+  const converted: ImageContent = { type: "image", data: fitted.data, mimeType: "image/webp" };
   // Pi adds this note only when it resizes; an image shrunk here reaches Pi within its limits.
   const note =
-    info.width !== currentSize.width || info.height !== currentSize.height
+    fitted.width !== currentSize.width || fitted.height !== currentSize.height
       ? formatDimensionNote({
           data: "",
           mimeType: "image/webp",
           originalWidth: currentSize.width,
           originalHeight: currentSize.height,
-          width: info.width,
-          height: info.height,
+          width: fitted.width,
+          height: fitted.height,
           wasResized: true,
         })
       : undefined;
   return note ? { image: converted, note } : { image: converted };
 }
 
-/** The original file behind a `read` result, when it is an image file. */
+/** The original file behind a `read` or full `view_image` result, when it is an image file. */
 function readSource(ctx: ExtensionContext, toolName: string, input: Record<string, unknown>): Buffer | undefined {
-  if (toolName !== "read" || typeof input.path !== "string" || !IMAGE_FILE.test(input.path)) return undefined;
+  const isRead = toolName === "read";
+  const isFullView = toolName === "view_image" && !Array.isArray(input.region);
+  if ((!isRead && !isFullView) || typeof input.path !== "string" || !IMAGE_FILE.test(input.path)) return undefined;
   try {
-    return fs.readFileSync(path.resolve(ctx.cwd, input.path));
+    return readFileChecked(ctx.cwd, input.path, SOURCE_MAX_FILE_MB).bytes;
   } catch {
     return undefined;
   }
@@ -184,10 +193,12 @@ export function acceptsWebp(model: { provider: string; id: string } | undefined,
 }
 
 export default function webpImages(pi: ExtensionAPI) {
-  const config = loadConfig();
+  const { config, error: configError } = loadConfigWithError();
+  let configErrorNotified = false;
   let sharpFailed = false;
-  // Deterministic per image, so repeated requests send identical bytes and keep the prompt cache.
+  // Deterministic per image and limit set, so repeated requests send identical bytes and keep the prompt cache.
   const fallbackCache = new Map<string, ImageContent>();
+  let fallbackCacheBytes = 0;
 
   const reportFailure = (ctx: ExtensionContext, error: unknown, what: string) => {
     const message = error instanceof Error ? error.message : String(error);
@@ -215,44 +226,77 @@ export default function webpImages(pi: ExtensionAPI) {
     );
   };
 
-  const toProviderFormat = async (image: ImageContent): Promise<ImageContent> => {
-    const key = createHash("sha256").update(image.data).digest("hex");
+  const toProviderFormat = async (image: ImageContent, limits: ImageLimits): Promise<ImageContent> => {
+    const key = `${createHash("sha256").update(image.data).digest("hex")}:${limits.maxWidth}x${limits.maxHeight}:${limits.maxBytes}`;
     const cached = fallbackCache.get(key);
     if (cached) return cached;
-    const sharp = await loadSharp();
-    const input = sharp(Buffer.from(image.data, "base64"));
-    const { hasAlpha } = await input.metadata();
-    // JPEG has no transparency; PNG keeps it.
-    const bytes = hasAlpha
-      ? await input.png().toBuffer()
-      : await input.jpeg({ quality: FALLBACK_JPEG_QUALITY }).toBuffer();
+    const fitted = await fitImage(Buffer.from(image.data, "base64"), limits, {
+      format: "provider",
+      sourceMimeType: image.mimeType,
+      allowWebp: false,
+    });
+    if (!fitted) {
+      throw new Error(`WebP image could not be fitted under ${limits.maxBytes} bytes.`);
+    }
     const converted: ImageContent = {
       type: "image",
-      data: bytes.toString("base64"),
-      mimeType: hasAlpha ? "image/png" : "image/jpeg",
+      data: fitted.data,
+      mimeType: fitted.mimeType,
     };
-    if (fallbackCache.size >= FALLBACK_CACHE_ENTRIES) fallbackCache.delete(fallbackCache.keys().next().value!);
-    fallbackCache.set(key, converted);
+    const entryBytes = converted.data.length;
+    if (entryBytes <= FALLBACK_CACHE_MAX_BYTES) {
+      while (
+        fallbackCache.size >= FALLBACK_CACHE_ENTRIES ||
+        (fallbackCacheBytes + entryBytes > FALLBACK_CACHE_MAX_BYTES && fallbackCache.size > 0)
+      ) {
+        const oldestKey = fallbackCache.keys().next().value!;
+        const oldest = fallbackCache.get(oldestKey);
+        fallbackCache.delete(oldestKey);
+        if (oldest) fallbackCacheBytes -= oldest.data.length;
+      }
+      fallbackCache.set(key, converted);
+      fallbackCacheBytes += entryBytes;
+    }
     return converted;
   };
 
+  pi.on("session_start", (_event, ctx) => {
+    fallbackCache.clear();
+    fallbackCacheBytes = 0;
+    if (configError && !configErrorNotified && ctx.hasUI) {
+      configErrorNotified = true;
+      ctx.ui.notify(`WebP Images: failed to parse ${configPath()} (${configError}); using defaults.`, "warning");
+    }
+  });
+
   pi.on("context", async (event, ctx) => {
     if (sharpFailed || acceptsWebp(ctx.model, config)) return undefined;
+    const limits = limitsFor(ctx);
     let changed = false;
-    for (const message of event.messages as Array<{ content?: unknown }>) {
-      if (!Array.isArray(message.content)) continue;
-      for (let index = 0; index < message.content.length; index++) {
-        const block = message.content[index] as ImageContent;
-        if (block?.type !== "image" || baseMime(block.mimeType) !== "image/webp") continue;
-        try {
-          message.content[index] = await toProviderFormat(block);
-          changed = true;
-        } catch (error) {
-          reportFailure(ctx, error, "A WebP image could not be converted for this model");
+    const nextMessages = await Promise.all(
+      event.messages.map(async (message) => {
+        const content = (message as { content?: unknown }).content;
+        if (!Array.isArray(content)) return message;
+        let messageChanged = false;
+        let nextContent: unknown[] | undefined;
+        for (let index = 0; index < content.length; index++) {
+          const block = content[index] as ImageContent;
+          if (block?.type !== "image" || baseMime(block.mimeType) !== "image/webp") continue;
+          try {
+            const converted = await toProviderFormat(block, limits);
+            if (!nextContent) nextContent = content.slice();
+            nextContent[index] = converted;
+            messageChanged = true;
+          } catch (error) {
+            reportFailure(ctx, error, "A WebP image could not be converted for this model");
+          }
         }
-      }
-    }
-    return changed ? { messages: event.messages } : undefined;
+        if (!messageChanged) return message;
+        changed = true;
+        return { ...message, content: nextContent } as typeof message;
+      }),
+    );
+    return changed ? { messages: nextMessages } : undefined;
   });
 
   if (!config.enabled) return;

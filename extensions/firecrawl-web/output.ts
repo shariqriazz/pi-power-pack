@@ -125,11 +125,14 @@ export async function formatScrapeOutput(payload: Record<string, unknown>, forma
     lines.push(valueText(data.answer) ?? "No answer returned.");
   } else if (format === "highlights") {
     const highlights = data.highlights;
-    lines.push(
-      Array.isArray(highlights)
-        ? highlights.map(String).join("\n\n")
-        : (valueText(highlights) ?? "No highlights returned."),
-    );
+    if (Array.isArray(highlights)) {
+      const items = highlights
+        .map((entry) => (typeof entry === "string" ? entry.trim() : valueText(record(entry).text)))
+        .filter((entry): entry is string => Boolean(entry));
+      lines.push(items.length ? items.join("\n\n") : "No highlights returned.");
+    } else {
+      lines.push(valueText(highlights) ?? valueText(record(highlights).text) ?? "No highlights returned.");
+    }
   } else if (format === "summary") {
     lines.push(valueText(data.summary) ?? "No summary returned.");
   } else {

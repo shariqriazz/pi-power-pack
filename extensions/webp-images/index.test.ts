@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import sharp from "sharp";
-import webpImages, { DEFAULT_CONFIG, acceptsWebp, loadConfig } from "./index.ts";
+import webpImages, { DEFAULT_CONFIG, acceptsWebp, convertImage, loadConfig } from "./index.ts";
 
 const noise = (width: number, height: number) =>
   sharp({
@@ -59,7 +59,7 @@ test(
   withAgentDir(undefined, () => {
     assert.deepEqual(loadConfig(), DEFAULT_CONFIG);
     const app = harness();
-    assert.deepEqual([...app.hooks.keys()], ["context"]);
+    assert.deepEqual([...app.hooks.keys()], ["session_start", "context"]);
     assert.equal(acceptsWebp({ provider: "cliproxy-responses", id: "factory/claude-haiku-5-5" }, DEFAULT_CONFIG), true);
     assert.equal(acceptsWebp({ provider: "cliproxy-responses", id: "xai/grok-4.7" }, DEFAULT_CONFIG), false);
   }),
@@ -205,5 +205,138 @@ test(
 
     const claude = harness({ provider: "cliproxy-responses", id: "factory/claude-opus-5-5" });
     assert.equal(await claude.hooks.get("context")!({ messages: messages() }, claude.ctx), undefined);
+  }),
+);
+
+test(
+  "context clones modified messages immutably, respects EXIF orientation, and bounds RGBA PNG fallback under maxBytes",
+  withAgentDir(undefined, async () => {
+    // 1. Immutable message cloning: original message and content array remain untouched.
+    const opaque = block(await noise(120, 80).webp().toBuffer(), "image/webp");
+    const origContent = [{ type: "text", text: "hi" }, opaque];
+    const origMessage = { role: "user", content: origContent };
+    const origMessages = [origMessage];
+    const grok = harness({
+      provider: "cliproxy-responses",
+      id: "xai/grok-4.7",
+      inputLimits: { images: { resize: { maxWidth: 400, maxHeight: 400, maxBytes: 40_000 } } },
+    });
+    const res = await grok.hooks.get("context")!({ messages: origMessages }, grok.ctx);
+    assert.notEqual(res.messages[0], origMessage, "modified message must be cloned");
+    assert.notEqual(res.messages[0].content, origContent, "modified content array must be cloned");
+    assert.equal(origContent[1], opaque, "original block must not be mutated in place");
+    assert.equal(res.messages[0].content[1].mimeType, "image/jpeg");
+
+    // 2. EXIF orientation-6 WebP (raw 120x60 -> displayed 60x120) is rotated upright in fallback.
+    const orient6Webp = block(
+      await scene(120, 60).withMetadata({ orientation: 6 }).webp({ quality: 85 }).toBuffer(),
+      "image/webp",
+    );
+    const orientRes = await grok.hooks.get("context")!(
+      { messages: [{ role: "user", content: [orient6Webp] }] },
+      grok.ctx,
+    );
+    const orientMeta = await sharp(Buffer.from(orientRes.messages[0].content[0].data, "base64")).metadata();
+    assert.equal(orientMeta.width, 60);
+    assert.equal(orientMeta.height, 120);
+    assert.ok((orientMeta.orientation ?? 1) === 1, "orientation should be baked into upright pixels");
+
+    // 3. Noisy RGBA WebP whose PNG exceeds tight maxBytes falls back to flattened JPEG strictly < maxBytes.
+    const rgbaNoise = await sharp({
+      create: {
+        width: 320,
+        height: 320,
+        channels: 4,
+        background: { r: 128, g: 128, b: 128, alpha: 0.7 },
+        noise: { type: "gaussian", mean: 128, sigma: 60 },
+      },
+    })
+      .webp({ quality: 90 })
+      .toBuffer();
+    const tightLimit = 25_000;
+    const tightGrok = harness({
+      provider: "cliproxy-responses",
+      id: "xai/grok-4.7",
+      inputLimits: { images: { resize: { maxWidth: 320, maxHeight: 320, maxBytes: tightLimit } } },
+    });
+    const boundedRes = await tightGrok.hooks.get("context")!(
+      { messages: [{ role: "user", content: [block(rgbaNoise, "image/webp")] }] },
+      tightGrok.ctx,
+    );
+    const outBlock = boundedRes.messages[0].content[0];
+    assert.equal(outBlock.mimeType, "image/jpeg");
+    assert.ok(outBlock.data.length < tightLimit, `${outBlock.data.length} must be < ${tightLimit}`);
+
+    // session_start clears fallbackCache without error.
+    tightGrok.hooks.get("session_start")!({}, tightGrok.ctx);
+  }),
+);
+
+test(
+  "property: convertImage enforces tight maxBytes on mustConvert TIFF, oversized WebP, and all 8 EXIF orientations",
+  withAgentDir({ enabled: true }, async (dir) => {
+    // 1. mustConvert TIFF under tight maxBytes steps down instead of returning unconverted TIFF.
+    const noisyTiff = await noise(300, 200).tiff().toBuffer();
+    const tightLimits = { maxWidth: 300, maxHeight: 200, maxBytes: 20_000 };
+    const convertedTiff = await convertImage(block(noisyTiff, "image/tiff"), 90, tightLimits);
+    assert.equal(convertedTiff.image.mimeType, "image/webp");
+    assert.ok(
+      convertedTiff.image.data.length < tightLimits.maxBytes,
+      `${convertedTiff.image.data.length} must be < ${tightLimits.maxBytes}`,
+    );
+
+    // 2. Oversized already-WebP exceeding maxBytes is stepped down rather than returned unchanged.
+    const bigWebp = await noise(300, 200).webp({ quality: 95 }).toBuffer();
+    const oversizedLimit = { maxWidth: 300, maxHeight: 200, maxBytes: Math.floor(bigWebp.length * 0.8) };
+    const shrunkWebp = await convertImage(block(bigWebp, "image/webp"), 90, oversizedLimit);
+    assert.equal(shrunkWebp.image.mimeType, "image/webp");
+    assert.ok(
+      shrunkWebp.image.data.length < oversizedLimit.maxBytes,
+      `${shrunkWebp.image.data.length} must be < ${oversizedLimit.maxBytes}`,
+    );
+
+    // 3. All 8 EXIF orientations convert upright within limits.
+    const base = await scene(100, 60).jpeg({ quality: 90 }).toBuffer();
+    for (let orientation = 1; orientation <= 8; orientation++) {
+      const oriented = await sharp(base).withMetadata({ orientation }).jpeg({ quality: 95 }).toBuffer();
+      const expected = orientation >= 5 ? { width: 60, height: 100 } : { width: 100, height: 60 };
+      const out = await convertImage(block(oriented, "image/jpeg"), 80, {
+        maxWidth: 200,
+        maxHeight: 200,
+        maxBytes: 200_000,
+      });
+      const meta = await sharp(Buffer.from(out.image.data, "base64")).metadata();
+      assert.deepEqual({ width: meta.width, height: meta.height }, expected, `orientation ${orientation}`);
+      assert.ok((meta.orientation ?? 1) === 1, `orientation ${orientation} baked upright`);
+    }
+
+    // 4. Full view_image (without region) uses original source file (with @ prefix) to avoid double-lossy encode.
+    const origPng = await scene(200, 100).png().toBuffer();
+    fs.writeFileSync(path.join(dir, "diagram.png"), origPng);
+    const jpegCopy = await sharp(origPng).jpeg({ quality: 50 }).toBuffer();
+    const app = harness(undefined, dir);
+    const fullView = await app.hooks.get("tool_result")!(
+      {
+        toolName: "view_image",
+        toolCallId: "v1",
+        input: { path: "@diagram.png" },
+        content: [block(jpegCopy, "image/jpeg")],
+      },
+      app.ctx,
+    );
+    assert.equal(fullView.content[0].mimeType, "image/webp");
+    assert.deepEqual(await size(fullView.content[0]), { width: 200, height: 100, format: "webp" });
+  }),
+);
+
+test(
+  "invalid webp-images.json notifies once on session_start",
+  withAgentDir(undefined, (dir) => {
+    fs.writeFileSync(path.join(dir, "webp-images.json"), "{ invalid");
+    const app = harness();
+    app.hooks.get("session_start")!({}, app.ctx);
+    app.hooks.get("session_start")!({}, app.ctx);
+    assert.equal(app.notices.length, 1);
+    assert.match(app.notices[0]!, /failed to parse/);
   }),
 );

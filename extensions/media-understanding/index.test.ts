@@ -14,6 +14,7 @@ const VISION = {
   input: ["text", "image"],
   reasoning: true,
   maxTokens: 8_000,
+  cost: { input: 2, output: 10, cacheRead: 0.5, cacheWrite: 2.5 },
 };
 const TEXT_ONLY = {
   provider: "text",
@@ -44,6 +45,7 @@ function harness(
   reply: (prompt: string) => { text?: string; error?: string },
   model: object = VISION,
   cwd = process.cwd(),
+  options?: { visionModel?: object; signal?: AbortSignal },
 ) {
   const hooks = new Map<string, (...args: any[]) => any>();
   const tools = new Map<string, any>();
@@ -56,6 +58,7 @@ function harness(
     registerTool: (tool: any) => tools.set(tool.name, tool),
     appendUsage: (record: any) => recordedUsage.push(record),
   } as never);
+  const visionModel = options?.visionModel ?? VISION;
   const media = {
     ...VISION,
     provider: "media",
@@ -68,9 +71,14 @@ function harness(
     ui: { notify: (message: string) => notices.push(message) },
     cwd,
     model,
+    signal: options?.signal,
     modelRegistry: {
       find: (provider: string, id: string) =>
-        provider === "vision" && id === "flash" ? VISION : provider === "media" && id === "gemini" ? media : undefined,
+        provider === "vision" && id === "flash"
+          ? visionModel
+          : provider === "media" && id === "gemini"
+            ? media
+            : undefined,
       getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "secret-key", headers: { "x-extra": "1" } }),
       streamSimple(_model: unknown, context: any, options: any) {
         prompts.push(`${options.reasoning}|${context.messages[0].content[0].text}`);
@@ -169,34 +177,38 @@ test(
 test(
   "view_image zooms at full resolution, caps repeats, and refuses for models that cannot see",
   withAgentDir({ images: { enabled: true, model: "vision/flash" }, maxViewsPerImage: 2 }, async (dir) => {
+    const tightVision = {
+      ...VISION,
+      inputLimits: { images: { resize: { maxWidth: 200, maxHeight: 200, maxBytes: 1_000_000 } } },
+    };
     fs.writeFileSync(
       path.join(dir, "shot.png"),
-      await sharp({ create: { width: 2400, height: 1200, channels: 3, background: "#336699" } })
+      await sharp({ create: { width: 320, height: 160, channels: 3, background: "#336699" } })
         .png()
         .toBuffer(),
     );
-    const app = harness(() => ({ text: "unused" }), VISION, dir);
+    const app = harness(() => ({ text: "unused" }), tightVision, dir, { visionModel: tightVision });
     const view = app.tools.get("view_image")!;
     const zoomed = await view.execute(
       "1",
-      { path: "shot.png", region: [100, 50, 500, 250] },
+      { path: "@shot.png", region: [20, 10, 140, 90] },
       undefined,
       undefined,
       app.ctx,
     );
-    assert.match(zoomed.content[0].text, /Region 100,50 to 500,250 of the 2400x1200 original/);
+    assert.match(zoomed.content[0].text, /Region 20,10 to 140,90 of the 320x160 original/);
     const crop = await sharp(Buffer.from(zoomed.content[1].data, "base64")).metadata();
-    assert.deepEqual([crop.width, crop.height], [400, 200], "the crop keeps full resolution");
+    assert.deepEqual([crop.width, crop.height], [120, 80], "the crop keeps full resolution");
 
     for (const attempt of ["f1", "f2", "f3"]) {
       await assert.rejects(
-        view.execute(attempt, { path: "shot.png", region: [3000, 3000, 3100, 3100] }, undefined, undefined, app.ctx),
-        /outside the 2400x1200 image/,
+        view.execute(attempt, { path: "shot.png", region: [500, 500, 600, 600] }, undefined, undefined, app.ctx),
+        /outside the 320x160 image/,
         "a failed view does not count toward the cap",
       );
     }
     const full = await view.execute("2", { path: "shot.png" }, undefined, undefined, app.ctx);
-    assert.match(full.content[0].text, /original 2400x1200, displayed at 1568x784/);
+    assert.match(full.content[0].text, /original 320x160, displayed at 200x100/);
     await view.execute("3", { path: "shot.png" }, undefined, undefined, app.ctx);
     await assert.rejects(
       view.execute("4", { path: "shot.png" }, undefined, undefined, app.ctx),
@@ -208,12 +220,12 @@ test(
       .get("ask_image")!
       .execute("q", { path: "shot.png", question: "What color?" }, undefined, undefined, app.ctx);
     const sent = await sharp(Buffer.from(app.sentImages.at(-1)!.data, "base64")).metadata();
-    assert.deepEqual([sent.width, sent.height], [1568, 784]);
+    assert.deepEqual([sent.width, sent.height], [200, 100]);
 
-    // Formats providers reject reach the model as PNG; unreadable files get a clear message.
+    // Formats providers reject reach the model as PNG/JPEG; unreadable files get a clear message.
     fs.writeFileSync(
       path.join(dir, "scan.tiff"),
-      await sharp({ create: { width: 300, height: 200, channels: 3, background: "#ffffff" } })
+      await sharp({ create: { width: 120, height: 80, channels: 3, background: "#ffffff" } })
         .tiff()
         .toBuffer(),
     );
@@ -229,6 +241,25 @@ test(
     await assert.rejects(
       view.execute("h", { path: "photo.heic" }, undefined, undefined, app.ctx),
       /HEIC photos need converting/,
+    );
+
+    // Pi-compatible macOS screenshot narrow no-break space variant before AM/PM resolves cleanly.
+    fs.copyFileSync(path.join(dir, "shot.png"), path.join(dir, "Screen 1.00\u202FPM.png"));
+    const macApp = harness(() => ({ text: "unused" }), tightVision, dir);
+    const macView = await macApp.tools
+      .get("view_image")!
+      .execute("mac", { path: "Screen 1.00 PM.png" }, undefined, undefined, macApp.ctx);
+    assert.match(macView.content[0].text, /original 320x160, displayed at 200x100/);
+
+    // When an image cannot fit under maxBytes, view_image throws instead of returning raw oversized bytes.
+    const impossibleVision = {
+      ...VISION,
+      inputLimits: { images: { resize: { maxWidth: 200, maxHeight: 200, maxBytes: 100 } } },
+    };
+    const impossible = harness(() => ({ text: "unused" }), impossibleVision, dir);
+    await assert.rejects(
+      impossible.tools.get("view_image")!.execute("tiny", { path: "shot.png" }, undefined, undefined, impossible.ctx),
+      /could not be fitted under/,
     );
 
     const blind = harness(() => ({ text: "unused" }), TEXT_ONLY, dir);
@@ -335,3 +366,140 @@ test("cropImage extracts the exact displayed quadrant on EXIF-rotated images and
     `expected rotated top-left red pixel, got [${pixels[0]},${pixels[1]}]`,
   );
 });
+
+test("property: cropImage matches rotated pixels and clamps edges across all 8 EXIF orientations", async () => {
+  const { cropImage } = await import("./index.ts");
+  const w = 64;
+  const h = 48;
+  const raw = Buffer.alloc(w * h * 3);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 3;
+      raw[idx] = x < w / 2 ? 240 : 20;
+      raw[idx + 1] = y < h / 2 ? 240 : 20;
+      raw[idx + 2] = x < w / 2 && y < h / 2 ? 220 : 40;
+    }
+  }
+  for (let orientation = 1; orientation <= 8; orientation++) {
+    const exifJpeg = await sharp(raw, { raw: { width: w, height: h, channels: 3 } })
+      .withMetadata({ orientation })
+      .jpeg({ quality: 99 })
+      .toBuffer();
+    const expectedFull = await sharp(exifJpeg).rotate().raw().toBuffer({ resolveWithObject: true });
+    const fw = expectedFull.info.width;
+    const fh = expectedFull.info.height;
+    const cropped = await cropImage(exifJpeg, [-10, -5, 20, 18]);
+    assert.equal(cropped.width, 20, `orientation ${orientation}`);
+    assert.equal(cropped.height, 18, `orientation ${orientation}`);
+    assert.equal(cropped.note, `[Region 0,0 to 20,18 of the ${fw}x${fh} original.]`);
+    const cropPixels = await sharp(Buffer.from(cropped.image.data, "base64")).raw().toBuffer();
+    // Top-left pixel (0,0) matches sharp().rotate() reference.
+    for (let c = 0; c < 3; c++) {
+      assert.ok(
+        Math.abs(cropPixels[c]! - expectedFull.data[c]!) <= 2,
+        `orientation ${orientation} channel ${c}: ${cropPixels[c]} vs ${expectedFull.data[c]}`,
+      );
+    }
+  }
+});
+
+test(
+  "describeAll leaves store clean on failure/abort, refreshes mtime on hit, and returns cleanly on Escape abort",
+  withAgentDir({ images: { enabled: true, model: "vision/flash", describeOnArrival: "always" } }, async (dir) => {
+    const store = path.join(dir, "media-understanding");
+
+    // Failed description must NOT leave an orphan file in store.
+    const failing = harness(() => ({ error: "backend down" }), VISION, dir);
+    const event = {
+      toolName: "screenshot",
+      toolCallId: "1",
+      input: {},
+      content: [PNG],
+    };
+    assert.equal(await failing.hooks.get("tool_result")!(event, failing.ctx), undefined);
+    assert.equal(fs.existsSync(store), false, "failed description must not write to store");
+
+    // Escape abort returns cleanly without throwing, notifying, or storing.
+    const ac = new AbortController();
+    ac.abort(new Error("aborted"));
+    const aborted = harness(() => ({ text: "unused" }), VISION, dir, { signal: ac.signal });
+    assert.equal(await aborted.hooks.get("tool_result")!(event, aborted.ctx), undefined);
+    assert.deepEqual(
+      await aborted.hooks.get("input")!({ text: "hi", images: [PNG], source: "interactive" }, aborted.ctx),
+      { action: "continue" },
+    );
+    assert.equal(aborted.notices.length, 0);
+    assert.equal(fs.existsSync(store), false);
+
+    // Successful description stores image; subsequent hit refreshes mtime.
+    const ok = harness(() => ({ text: "A button." }), VISION, dir);
+    const res1 = await ok.hooks.get("tool_result")!(event, ok.ctx);
+    const saved = /saved at (\S+)\. Use/.exec(res1.content[0].text)![1]!;
+    const oldTime = new Date(Date.now() - 25 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(saved, oldTime, oldTime);
+    const beforeMtime = fs.statSync(saved).mtimeMs;
+    await ok.hooks.get("tool_result")!(event, ok.ctx);
+    const afterMtime = fs.statSync(saved).mtimeMs;
+    assert.ok(afterMtime > beforeMtime + 1000, "hash hit should refresh mtime");
+  }),
+);
+
+test(
+  "ask_video surfaces HTTP-200 body.error/failed status and accounts cache_write_tokens",
+  withAgentDir({ video: { enabled: true, model: "media/gemini" }, maxFileMB: 1 }, async (dir) => {
+    fs.writeFileSync(path.join(dir, "clip.mp4"), Buffer.from("fake-mp4"));
+    const app = harness(() => ({}), VISION, dir);
+    const tool = app.tools.get("ask_video")!;
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            status: "failed",
+            error: { message: "content filtered" },
+            output: [],
+          }),
+          { status: 200 },
+        )) as typeof fetch;
+      await assert.rejects(
+        tool.execute("e1", { path: "clip.mp4", question: "?" }, undefined, undefined, app.ctx),
+        /The video model failed: content filtered/,
+      );
+
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            output: [{ content: [{ type: "output_text", text: "Done." }] }],
+            usage: {
+              input_tokens: 1000,
+              output_tokens: 50,
+              total_tokens: 1050,
+              input_tokens_details: { cached_tokens: 300, cache_write_tokens: 200 },
+            },
+          }),
+          { status: 200 },
+        )) as typeof fetch;
+      await tool.execute("e2", { path: "clip.mp4", question: "?" }, undefined, undefined, app.ctx);
+      const u = app.recordedUsage.at(-1).usage;
+      assert.equal(u.input, 500);
+      assert.equal(u.cacheRead, 300);
+      assert.equal(u.cacheWrite, 200);
+      assert.ok(u.cost.cacheWrite > 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }),
+);
+
+test(
+  "invalid media-understanding.json notifies once on session_start",
+  withAgentDir(undefined, (dir) => {
+    fs.writeFileSync(path.join(dir, "media-understanding.json"), "{ invalid json");
+    const app = harness(() => ({}));
+    assert.equal(app.tools.size, 0);
+    app.hooks.get("session_start")!({}, app.ctx);
+    app.hooks.get("session_start")!({}, app.ctx);
+    assert.equal(app.notices.length, 1);
+    assert.match(app.notices[0]!, /failed to parse/);
+  }),
+);
