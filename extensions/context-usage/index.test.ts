@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 
@@ -143,11 +142,6 @@ test("keeps core parsing and estimate helpers available", () => {
   ]);
 });
 
-test("is standalone and has no private runtime imports", async () => {
-  const source = await readFile(new URL("./index.ts", import.meta.url), "utf8");
-  assert.doesNotMatch(source, /\.\.\/_lib\//);
-});
-
 test("parses the Pi 1.0 structured system prompt without double counting", () => {
   const prompt = [
     "You are an expert coding assistant running in Pi.",
@@ -215,4 +209,216 @@ test("excludes direct tools hidden by codemode.mode=only and matches Claude 5.x 
   );
   const toolsSection = snapshot.sections.find((section) => section.id === "tools");
   assert.match(toolsSection?.title ?? "", /Tools \(2\/3 declared\)/);
+});
+
+test("quiet startup mounts under rapid <100ms redraws and recovers if Ctrl+T drops the card", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const handlers = new Map<string, (event: any, ctx: any) => any>();
+  piContextUsage({
+    on(name: string, handler: (event: any, ctx: any) => any) {
+      handlers.set(name, handler);
+    },
+    registerCommand() {},
+    getActiveTools: () => ["read"],
+    getAllTools: () => [
+      {
+        name: "read",
+        description: "Read a file",
+        parameters: { type: "object", properties: {} },
+        sourceInfo: { source: "builtin" },
+      },
+    ],
+  } as never);
+
+  const resources = { children: [] as unknown[] };
+  const document = { children: [{ children: [] }, resources, { children: [] }] };
+  const tui = { children: [document], requestRender() {} };
+  let capture: any;
+  const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+  await handlers.get("session_start")?.(
+    {},
+    {
+      hasUI: true,
+      cwd: "/tmp",
+      model: undefined,
+      isProjectTrusted: () => false,
+      getSystemPrompt: () => "You are a helpful assistant.",
+      getContextUsage: () => ({ tokens: 1200, contextWindow: 200000, percent: 0.6 }),
+      sessionManager: { getEntries: () => [], getLeafId: () => null },
+      ui: {
+        theme,
+        setWidget(name: string, value: any) {
+          if (name === "__pi_context_usage_capture") capture = value;
+        },
+      },
+    },
+  );
+
+  const widget = capture(tui);
+  try {
+    // 25 redraws spaced 40ms apart (1000ms total) cover >10 attempts at 50ms intervals.
+    for (let frame = 0; frame < 25; frame++) {
+      widget.render(80);
+      t.mock.timers.tick(40);
+    }
+    assert.equal(resources.children.length, 1, "mounts even when redraws arrive faster than 100ms");
+    assert.equal((globalThis as any).__piContextUsageInstallTimer, undefined, "clears timer after mount");
+
+    // Simulate Ctrl+T rebuilding and dropping the previously mounted card.
+    resources.children.length = 0;
+    widget.render(80);
+    t.mock.timers.tick(50);
+    assert.equal(resources.children.length, 1, "re-mounts after a previously mounted card is dropped");
+    assert.equal((globalThis as any).__piContextUsageInstallTimer, undefined);
+  } finally {
+    await handlers.get("session_shutdown")?.({}, { hasUI: true, ui: { setWidget() {} } });
+  }
+});
+
+test("failed mounts are bounded and do not reschedule indefinitely on later renders", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const handlers = new Map<string, (event: any, ctx: any) => any>();
+  piContextUsage({
+    on(name: string, handler: (event: any, ctx: any) => any) {
+      handlers.set(name, handler);
+    },
+    registerCommand() {},
+    getActiveTools: () => [],
+    getAllTools: () => [],
+  } as never);
+
+  const tui = { children: [{ children: [] }], requestRender() {} };
+  let capture: any;
+  const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+  await handlers.get("session_start")?.(
+    {},
+    {
+      hasUI: true,
+      cwd: "/tmp",
+      model: undefined,
+      isProjectTrusted: () => false,
+      getSystemPrompt: () => "You are Pi.",
+      sessionManager: { getEntries: () => [], getLeafId: () => null },
+      ui: {
+        theme,
+        setWidget(name: string, value: any) {
+          if (name === "__pi_context_usage_capture") capture = value;
+        },
+      },
+    },
+  );
+
+  const widget = capture(tui);
+  try {
+    widget.render(80);
+    for (let step = 0; step < 35; step++) t.mock.timers.tick(50);
+    assert.equal((globalThis as any).__piContextUsageInstallTimer, undefined);
+
+    widget.render(80);
+    widget.render(80);
+    assert.equal(
+      (globalThis as any).__piContextUsageInstallTimer,
+      undefined,
+      "later redraws do not restart failed install loops",
+    );
+  } finally {
+    await handlers.get("session_shutdown")?.({}, { hasUI: true, ui: { setWidget() {} } });
+  }
+});
+
+test("counts tool_search-activated deferred and codemode tools as declared while keeping hidden tools excluded", () => {
+  const snapshot = internals.buildSnapshot(
+    {
+      getActiveTools: () => ["read", "mcp__docs__search", "mcp__code__run", "internal_hidden"],
+      getSettings: () => ({ codemode: { mode: "mixed" } }),
+      getAllTools: () => [
+        {
+          name: "read",
+          description: "Read files",
+          exposure: "direct",
+          parameters: { type: "object", properties: {} },
+          sourceInfo: { source: "builtin" },
+        },
+        {
+          name: "mcp__docs__search",
+          description: "Search docs",
+          exposure: "deferred",
+          parameters: { type: "object", properties: { q: { type: "string" } } },
+          sourceInfo: { source: "mcp" },
+        },
+        {
+          name: "mcp__code__run",
+          description: "Run code helper",
+          exposure: "codemode",
+          parameters: { type: "object", properties: {} },
+          sourceInfo: { source: "mcp" },
+        },
+        {
+          name: "mcp__docs__unused",
+          description: "Unactivated deferred tool",
+          exposure: "deferred",
+          parameters: { type: "object", properties: {} },
+          sourceInfo: { source: "mcp" },
+        },
+        {
+          name: "internal_hidden",
+          description: "Hidden tool",
+          exposure: "hidden",
+          parameters: { type: "object", properties: {} },
+          sourceInfo: { source: "extension" },
+        },
+      ],
+    } as never,
+    () => "You are Pi.",
+  );
+
+  assert.deepEqual(
+    snapshot.tools.map((tool) => tool.name),
+    ["read", "mcp__docs__search", "mcp__code__run"],
+  );
+  const toolsSection = snapshot.sections.find((section) => section.id === "tools");
+  assert.match(toolsSection?.title ?? "", /Tools \(3\/5 declared\)/);
+});
+
+test("keeps wide Unicode frames within width, handles circular tool schemas, and fetches tools once per snapshot", () => {
+  const circular: Record<string, unknown> = { type: "object", properties: {} };
+  circular.properties = {
+    self: circular,
+    note: { type: "string", description: "日本語の説明 🚀" },
+  };
+  let allToolsCalls = 0;
+  const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+  const snapshot = internals.buildSnapshot(
+    {
+      getActiveTools: () => ["ツール検索🔍"],
+      getAllTools: () => {
+        allToolsCalls += 1;
+        return [
+          {
+            name: "ツール検索🔍",
+            description: "日本語ツール説明 🚀",
+            parameters: circular,
+            sourceInfo: { source: "extension", scope: "project", path: "/workspace/日本語/ツール定義.ts" },
+          },
+        ];
+      },
+    } as never,
+    () => "You are Pi.",
+    undefined,
+    () => ({ tokens: 2400, contextWindow: 200000, percent: 1.2 }),
+    () => ({ provider: "openai-codex", id: "モデル🚀", api: "openai-codex-responses" }),
+  );
+
+  assert.equal(allToolsCalls, 1, "buildSnapshot fetches getAllTools() only once");
+  for (const width of [80, 48, 32]) {
+    const summaryLines = internals.renderSummary(snapshot, theme as never, width);
+    assert.ok(
+      summaryLines.every((line) => visibleWidth(line) <= width),
+      `summary lines fit width ${width}`,
+    );
+  }
+  const expandedLines = internals.renderExpanded(snapshot, theme as never, 80);
+  const toolHeaderLine = expandedLines.find((line) => line.includes("ツール検索🔍"));
+  assert.ok(toolHeaderLine, "expanded view includes Unicode tool header");
+  assert.ok(visibleWidth(toolHeaderLine) <= 80, "expanded Unicode tool header fits width 80");
 });

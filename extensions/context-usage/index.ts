@@ -8,10 +8,11 @@ import type {
   ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import { buildSessionContext, convertToLlm, getAgentDir, keyText } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { frameBottom, padLine, sanitizeTerminalText } from "../shared/tui-dashboard.ts";
 import {
   compactCount,
   configPaths,
@@ -28,7 +29,6 @@ import {
   RESOURCE_HEADER_RE,
   SEP,
   stringValue,
-  stripAnsi,
   type ContainerLike,
   type JsonValue,
 } from "./helpers.ts";
@@ -189,6 +189,7 @@ type ContextUsageGlobal = typeof globalThis & {
   __piContextUsageBlock?: StartupContextComponent;
   __piContextUsageMode?: ViewMode;
   __piContextUsageInstallTimer?: ReturnType<typeof setTimeout>;
+  __piContextUsageInstallTarget?: StartupContextComponent;
   __piContextUsageModel?: ModelSummary;
 };
 
@@ -224,11 +225,6 @@ function estimatedTokenLabel(tokens: number, layout: TokenLabelLayout = tokenLab
 
 function estimatedTokenField(tokens: number, layout: TokenLabelLayout): string {
   return estimatedTokenLabel(tokens, layout).padEnd(layout.fieldWidth, " ");
-}
-
-function exactTokenLabel(tokens: number, layout: TokenLabelLayout = tokenLabelLayout([tokens])): string {
-  const leftPad = " ".repeat(Math.max(0, layout.unitWidth - tokenIntegerWidth(tokens)) + 1);
-  return `${leftPad}${compactCount(tokens)}`;
 }
 
 function tokenLabelLayout(tokens: number[]): TokenLabelLayout {
@@ -994,12 +990,14 @@ function estimateOpenAIToolDefinitionTokens(tool: ToolSummary): number {
   tokens += estimateOpenAIToolTextTokens(`${tool.name}:${trimFinalPeriod(tool.description)}`);
   const propertyEntries = Object.entries(getSchemaProperties(tool.schema));
   if (propertyEntries.length > 0) tokens += 3;
+  const seen = new Set<unknown>();
+  if (tool.schema && typeof tool.schema === "object") seen.add(tool.schema);
   for (const [propertyName, property] of propertyEntries)
-    tokens += estimateOpenAIPropertyTokens(propertyName, property);
+    tokens += estimateOpenAIPropertyTokens(propertyName, property, seen);
   return tokens;
 }
 
-function estimateOpenAIPropertyTokens(propertyName: string, property: unknown): number {
+function estimateOpenAIPropertyTokens(propertyName: string, property: unknown, seen = new Set<unknown>()): number {
   const propInit = 3;
   const propKey = 3;
   const enumInit = -3;
@@ -1015,18 +1013,26 @@ function estimateOpenAIPropertyTokens(propertyName: string, property: unknown): 
     `${propertyName}:${schemaPropertyType(property)}:${schemaPropertyDescription(property)}`,
   );
 
+  if (property && typeof property === "object") {
+    if (seen.has(property)) return tokens;
+    seen.add(property);
+  }
+
   const nestedEntries = Object.entries(getSchemaProperties(property));
   if (nestedEntries.length > 0) {
     tokens += propInit;
     for (const [nestedName, nestedProperty] of nestedEntries)
-      tokens += estimateOpenAIPropertyTokens(nestedName, nestedProperty);
+      tokens += estimateOpenAIPropertyTokens(nestedName, nestedProperty, seen);
   }
 
   const itemEntries = Object.entries(schemaArrayItemProperties(property));
   if (itemEntries.length > 0) {
     tokens += propInit;
-    for (const [itemName, itemProperty] of itemEntries) tokens += estimateOpenAIPropertyTokens(itemName, itemProperty);
+    for (const [itemName, itemProperty] of itemEntries)
+      tokens += estimateOpenAIPropertyTokens(itemName, itemProperty, seen);
   }
+
+  if (property && typeof property === "object") seen.delete(property);
 
   return tokens;
 }
@@ -1057,7 +1063,7 @@ function buildToolDisplayEstimate(tool: ToolSummary, heuristic: ResolvedHeuristi
 
 function isHiddenByCodemode(tool: ToolInfo, activeNames: ReadonlySet<string>, codemodeOnly: boolean): boolean {
   const exposure = (tool as { exposure?: string }).exposure;
-  if (exposure === "codemode" || exposure === "deferred" || exposure === "hidden") return true;
+  if (exposure === "hidden") return true;
   if (codemodeOnly && activeNames.has("codemode") && (exposure === undefined || exposure === "direct")) {
     return tool.name !== "codemode";
   }
@@ -1067,9 +1073,10 @@ function isHiddenByCodemode(tool: ToolInfo, activeNames: ReadonlySet<string>, co
 function buildToolsSection(
   pi: ExtensionAPI,
   heuristic: ResolvedHeuristic,
+  allTools: ToolInfo[],
+  activeTools: string[],
 ): { section?: PrefixSection; tools: ToolSummary[] } {
-  const activeNames = new Set(pi.getActiveTools());
-  const allTools = pi.getAllTools();
+  const activeNames = new Set(activeTools);
   const codemodeOnly =
     (pi as { getSettings?: () => { codemode?: { mode?: string } } }).getSettings?.()?.codemode?.mode === "only";
   const declaredToolInfos = allTools.filter(
@@ -1252,7 +1259,9 @@ function buildSnapshot(
 
   // Tools are resolved before the system section so the runtime prompt row can attribute
   // the tool/extension instructions embedded in it (issue #9).
-  const { section: toolsSection, tools } = buildToolsSection(pi, heuristic);
+  const allTools = pi.getAllTools();
+  const activeTools = pi.getActiveTools();
+  const { section: toolsSection, tools } = buildToolsSection(pi, heuristic, allTools, activeTools);
   const runtimeAdditions = detectRuntimeAdditions(promptRemainder, tools);
 
   const sections: PrefixSection[] = [
@@ -1283,14 +1292,14 @@ function buildSnapshot(
   // still invalidate cached counts.
   const contentHash = createHash("sha1")
     .update(systemPrompt)
-    .update(JSON.stringify(pi.getAllTools().map((tool) => [tool.name, tool.description, tool.parameters])))
+    .update(safeMinifiedJson(allTools.map((tool) => [tool.name, tool.description, tool.parameters])))
     .digest("hex");
   const signature = [
     contentHash,
     model ? `${model.provider}:${model.id}:${model.api}` : "no-model",
     `${heuristic.label}:${heuristic.textDenominator}:${heuristic.sessionDenominator}:${heuristic.toolDenominator}:${heuristic.toolNumerator}`,
-    JSON.stringify(config),
-    pi.getActiveTools().join(","),
+    safeMinifiedJson(config),
+    activeTools.join(","),
     session
       ? `${session.thinkingChars}:${session.toolOutputChars}:${session.messageChars}:${session.messageCount}`
       : "no-session",
@@ -1359,8 +1368,6 @@ function renderHeader(snapshot: PrefixSnapshot, mode: ViewMode, theme: Theme): s
 type MetricRow = {
   label: string;
   tokens: number;
-  /** pi-reported numbers render without the ~ estimate marker. */
-  exact?: boolean;
   /** total rows: accent + bold. */
   emphasis?: boolean;
   /** dim suffix, parens included, e.g. "(1.2k ch)" or "(residual)". */
@@ -1370,7 +1377,7 @@ type MetricRow = {
 };
 
 function renderMetricRow(row: MetricRow, theme: Theme, layout?: TokenLabelLayout): string {
-  const tokenText = `${row.exact ? exactTokenLabel(row.tokens, layout) : estimatedTokenLabel(row.tokens, layout)} tokens`;
+  const tokenText = `${estimatedTokenLabel(row.tokens, layout)} tokens`;
   if (row.emphasis) {
     return `  ${accent(theme, theme.bold(`${padLabel(row.label)}${tokenText}`))}${row.detail ? ` ${theme.fg("dim", row.detail)}` : ""}`;
   }
@@ -1381,7 +1388,7 @@ function renderMetricRow(row: MetricRow, theme: Theme, layout?: TokenLabelLayout
 
 function joinLeftRight(left: string, right: string, width: number, gap = 2): string {
   if (!right) return left;
-  const used = stripAnsi(left).length + stripAnsi(right).length;
+  const used = visibleWidth(left) + visibleWidth(right);
   return `${left}${" ".repeat(Math.max(gap, width - used))}${right}`;
 }
 
@@ -1460,13 +1467,16 @@ function renderExpandedToolHeader(
   const indent = "    ";
   const gap = 2;
   const token = estimatedTokenField(tool.tokens, tokenLayout);
-  const labelWidth = Math.max(12, maxWidth - indent.length - gap - tokenLayout.fieldWidth);
-  const name = tool.name.length > labelWidth ? middleTruncatePath(tool.name, labelWidth) : tool.name;
-  const sourceRoom = labelWidth - name.length - SEP.length;
-  const source = tool.source && sourceRoom >= 8 ? middleTruncatePath(tildeAll(tool.source), sourceRoom) : "";
-  const plainLabel = source ? `${name}${SEP}${source}` : name;
-  const used = indent.length + plainLabel.length + tokenLayout.fieldWidth;
+  const tokenWidth = visibleWidth(token);
+  const labelWidth = Math.max(12, maxWidth - indent.length - gap - tokenWidth);
+  const rawName = visibleWidth(tool.name) > labelWidth ? middleTruncatePath(tool.name, labelWidth) : tool.name;
+  const name = visibleWidth(rawName) > labelWidth ? truncateToWidth(rawName, labelWidth, ELLIPSIS) : rawName;
+  const sourceRoom = labelWidth - visibleWidth(name) - visibleWidth(SEP);
+  const rawSource = tool.source && sourceRoom >= 8 ? middleTruncatePath(tildeAll(tool.source), sourceRoom) : "";
+  const source =
+    rawSource && visibleWidth(rawSource) > sourceRoom ? truncateToWidth(rawSource, sourceRoom, ELLIPSIS) : rawSource;
   const styled = `${theme.fg("text", theme.bold(name))}${source ? theme.fg("dim", `${SEP}${source}`) : ""}`;
+  const used = indent.length + visibleWidth(styled) + tokenWidth;
   return `${indent}${styled}${" ".repeat(Math.max(gap, maxWidth - used))}${accent(theme, token)}`;
 }
 
@@ -1615,8 +1625,6 @@ function renderSessionRows(snapshot: PrefixSnapshot, theme: Theme, width: number
         {
           label: "Total request",
           tokens: usage.tokens,
-          // Pi reports this as an estimate (last usage plus trailing messages).
-          exact: false,
           emphasis: true,
           detail: percent && window ? `(${percent} / ${window} ctx)` : "(Pi estimate)",
         },
@@ -1658,17 +1666,11 @@ function contextSummaryFrame(theme: Theme, title: string, rows: string[], width:
   const top =
     theme.fg("border", "╭") +
     accent(theme, label) +
-    theme.fg("border", "─".repeat(Math.max(0, inner - stripAnsi(label).length)) + "╮");
-  const body = rows.map((row) => {
-    const clipped = truncateToWidth(row, inner, "…");
-    return (
-      theme.fg("border", "│") +
-      clipped +
-      " ".repeat(Math.max(0, inner - stripAnsi(clipped).length)) +
-      theme.fg("border", "│")
-    );
-  });
-  return [top, ...body, theme.fg("border", `╰${"─".repeat(inner)}╯`)];
+    theme.fg("border", "─".repeat(Math.max(0, inner - visibleWidth(label))) + "╮");
+  const body = rows.map(
+    (row) => theme.fg("border", "│") + padLine(truncateToWidth(row, inner, "…"), inner) + theme.fg("border", "│"),
+  );
+  return [top, ...body, frameBottom(theme, safeWidth)];
 }
 
 function renderSummary(snapshot: PrefixSnapshot, theme: Theme, width = 80): string[] {
@@ -1830,6 +1832,7 @@ function wrapLines(lines: string[], width: number): string[] {
 
 class StartupContextComponent implements Component {
   readonly __piContextUsageBlock = true;
+  failedInstallLoops = 0;
   private cachedSignature?: string;
   private cachedMode?: ViewMode;
   private cachedWidth?: number;
@@ -1919,7 +1922,7 @@ class StartupContextComponent implements Component {
 
 function renderPlain(component: Component, width = 120): string {
   try {
-    return stripAnsi(component.render(width).join("\n"));
+    return sanitizeTerminalText(component.render(width).join("\n"));
   } catch {
     return "";
   }
@@ -2005,18 +2008,46 @@ function installContextBlock(block: StartupContextComponent, allowQuietFallback 
   return true;
 }
 
-function scheduleInstall(block: StartupContextComponent): void {
+const MAX_FAILED_INSTALL_LOOPS = 1;
+
+function clearInstallTimer(): void {
   if (g.__piContextUsageInstallTimer) clearTimeout(g.__piContextUsageInstallTimer);
+  g.__piContextUsageInstallTimer = undefined;
+  g.__piContextUsageInstallTarget = undefined;
+}
+
+function scheduleInstall(block: StartupContextComponent, options: { force?: boolean } = {}): void {
+  if (options.force) block.failedInstallLoops = 0;
+  if (g.__piContextUsageInstallTimer) {
+    if (g.__piContextUsageInstallTarget === block) return;
+    clearInstallTimer();
+  }
+  if (!options.force && block.failedInstallLoops >= MAX_FAILED_INSTALL_LOOPS) return;
+
   let attempts = 0;
+  const scheduleNext = (delayMs: number) => {
+    const timer = setTimeout(attempt, delayMs);
+    timer.unref?.();
+    g.__piContextUsageInstallTimer = timer;
+    g.__piContextUsageInstallTarget = block;
+  };
   const attempt = () => {
+    g.__piContextUsageInstallTimer = undefined;
+    g.__piContextUsageInstallTarget = undefined;
+    if (g.__piContextUsageBlock !== block) return;
     attempts++;
     // Prefer the resource-list anchor; fall back only after it has had time to render.
-    if (safely(() => installContextBlock(block, attempts > 10), false)) return;
-    if (attempts < 30) {
-      g.__piContextUsageInstallTimer = setTimeout(attempt, 50);
+    if (safely(() => installContextBlock(block, attempts > 10), false)) {
+      block.failedInstallLoops = 0;
+      return;
     }
+    if (attempts < 30) {
+      scheduleNext(50);
+      return;
+    }
+    if (g.__piContextUsageTui) block.failedInstallLoops += 1;
   };
-  g.__piContextUsageInstallTimer = setTimeout(attempt, 0);
+  scheduleNext(0);
 }
 
 function setMode(mode: ViewMode): void {
@@ -2057,7 +2088,6 @@ export const internals = {
   tokenLabelLayout,
   estimatedTokenLabel,
   estimatedTokenField,
-  exactTokenLabel,
   renderMetricRow,
   // proportion (design language §8)
   ctxShareLabel,
@@ -2072,7 +2102,7 @@ export const internals = {
   renderSummary,
   renderCompact,
   renderExpanded,
-  stripAnsi,
+  stripAnsi: sanitizeTerminalText,
 };
 
 export type {
@@ -2134,6 +2164,7 @@ export default function piContextUsage(pi: ExtensionAPI) {
 
     ctx.ui.setWidget("__pi_context_usage_capture", (tui: ContextUsageTui) => {
       g.__piContextUsageTui = tui;
+      if (g.__piContextUsageBlock) g.__piContextUsageBlock.failedInstallLoops = 0;
       return {
         render: () => {
           const activeBlock = g.__piContextUsageBlock;
@@ -2161,8 +2192,7 @@ export default function piContextUsage(pi: ExtensionAPI) {
   pi.on("session_shutdown", async (_event, ctx) => {
     if (!ownsCard) return;
     ownsCard = false;
-    if (g.__piContextUsageInstallTimer) clearTimeout(g.__piContextUsageInstallTimer);
-    g.__piContextUsageInstallTimer = undefined;
+    clearInstallTimer();
     const block = g.__piContextUsageBlock;
     const chat = g.__piContextUsageChat;
     if (block && chat) {
@@ -2192,7 +2222,7 @@ export default function piContextUsage(pi: ExtensionAPI) {
           ? requested
           : nextMode(g.__piContextUsageMode ?? g.__piContextUsageBlock?.getMode() ?? DEFAULT_MODE);
       setMode(mode);
-      if (g.__piContextUsageBlock) scheduleInstall(g.__piContextUsageBlock);
+      if (g.__piContextUsageBlock) scheduleInstall(g.__piContextUsageBlock, { force: true });
       ctx.ui.notify(`[Context Usage] view: ${mode}`, "info");
     },
   });

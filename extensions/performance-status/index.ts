@@ -41,7 +41,8 @@ function values(metrics: GenerationMetrics, now = Date.now()) {
   const generationSeconds = metrics.firstTokenAt
     ? Math.max(0, ((metrics.completedAt ?? now) - metrics.firstTokenAt) / 1_000)
     : undefined;
-  const tps = generationSeconds && generationSeconds > 0.05 ? outputTokens / generationSeconds : undefined;
+  const tps =
+    outputTokens > 0 && generationSeconds && generationSeconds > 0.05 ? outputTokens / generationSeconds : undefined;
   return {
     elapsed,
     ttft,
@@ -88,10 +89,28 @@ export default function performanceStatus(pi: ExtensionAPI) {
   let doneTimer: ReturnType<typeof setTimeout> | undefined;
   let lastRenderAt = 0;
 
+  const cancelRenderTimer = () => {
+    if (!renderTimer) return;
+    clearTimeout(renderTimer);
+    renderTimer = undefined;
+  };
+
   const cancelDoneTimer = () => {
     if (!doneTimer) return;
     clearTimeout(doneTimer);
     doneTimer = undefined;
+  };
+
+  const resetMetrics = () => {
+    cancelRenderTimer();
+    cancelDoneTimer();
+    metrics.requestStartedAt = undefined;
+    metrics.firstTokenAt = undefined;
+    metrics.completedAt = undefined;
+    metrics.streamedChars = 0;
+    metrics.exactOutputTokens = undefined;
+    metrics.runningTools.clear();
+    metrics.phase = "idle";
   };
 
   const scheduleDoneHide = (ctx: ExtensionContext) => {
@@ -138,9 +157,16 @@ export default function performanceStatus(pi: ExtensionAPI) {
 
   // turn_start precedes local request preparation (context hooks, auth); the
   // provider headers hook fires just before the HTTP call, including retries.
-  pi.on("before_provider_headers", () => {
-    if (metrics.phase !== "waiting") return;
+  pi.on("before_provider_headers", (_event, ctx) => {
+    if (metrics.phase !== "waiting" && metrics.phase !== "generating") return;
+    const retryingStream = metrics.phase === "generating" || metrics.firstTokenAt !== undefined;
     metrics.requestStartedAt = Date.now();
+    metrics.firstTokenAt = undefined;
+    metrics.completedAt = undefined;
+    metrics.streamedChars = 0;
+    metrics.exactOutputTokens = undefined;
+    metrics.phase = "waiting";
+    if (retryingStream) render(ctx, true);
   });
 
   pi.on("message_update", (event, ctx) => {
@@ -157,7 +183,24 @@ export default function performanceStatus(pi: ExtensionAPI) {
   pi.on("message_end", (event, ctx) => {
     if (event.message.role !== "assistant") return;
     metrics.completedAt ??= Date.now();
-    metrics.exactOutputTokens = event.message.usage.output;
+    const output = event.message.usage?.output;
+    const interrupted = event.message.stopReason === "aborted" || event.message.stopReason === "error";
+    if (typeof output === "number" && (output > 0 || !interrupted)) {
+      metrics.exactOutputTokens = output;
+    }
+    metrics.phase = "done";
+    render(ctx, true);
+    scheduleDoneHide(ctx);
+  });
+
+  pi.on("agent_end", (_event, ctx) => {
+    if ((metrics.phase !== "waiting" && metrics.phase !== "generating") || metrics.completedAt !== undefined) return;
+    if (metrics.streamedChars === 0 && !metrics.exactOutputTokens) {
+      resetMetrics();
+      if (ctx.hasUI) ctx.ui.setStatus(STATUS_ID, undefined);
+      return;
+    }
+    metrics.completedAt = Date.now();
     metrics.phase = "done";
     render(ctx, true);
     scheduleDoneHide(ctx);
@@ -182,22 +225,12 @@ export default function performanceStatus(pi: ExtensionAPI) {
   });
 
   pi.on("session_start", (_event, ctx) => {
-    if (renderTimer) clearTimeout(renderTimer);
-    renderTimer = undefined;
-    cancelDoneTimer();
-    metrics.requestStartedAt = undefined;
-    metrics.firstTokenAt = undefined;
-    metrics.completedAt = undefined;
-    metrics.streamedChars = 0;
-    metrics.exactOutputTokens = undefined;
-    metrics.runningTools.clear();
-    metrics.phase = "idle";
+    resetMetrics();
     if (ctx.hasUI) ctx.ui.setStatus(STATUS_ID, undefined);
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
-    if (renderTimer) clearTimeout(renderTimer);
-    renderTimer = undefined;
+    cancelRenderTimer();
     cancelDoneTimer();
     if (ctx.hasUI) ctx.ui.setStatus(STATUS_ID, undefined);
   });

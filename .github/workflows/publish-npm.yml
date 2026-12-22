@@ -20,20 +20,20 @@ jobs:
     runs-on: ubuntu-latest
     environment: npm
     steps:
-      - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
         with:
           cache: true
-      - run: mise exec --locked -- bun install --frozen-lockfile
-      - run: mise exec --locked -- bun run validate
       - name: Publish if this exact version is not on npm
         run: |
-          PACKAGE_NAME=$(node -p "require('./package.json').name")
-          CURRENT_VERSION=$(node -p "require('./package.json').version")
+          PACKAGE_NAME=$(mise exec --locked -- node -p "require('./package.json').name")
+          CURRENT_VERSION=$(mise exec --locked -- node -p "require('./package.json').version")
           # Check the exact version, so rerunning an older commit never republishes.
-          if npm view "$PACKAGE_NAME@$CURRENT_VERSION" version >/dev/null 2>&1; then
+          if mise exec --locked -- npm view "$PACKAGE_NAME@$CURRENT_VERSION" version >/dev/null 2>&1; then
             echo "Version $CURRENT_VERSION is already published on npm. Skipping publish step."
           else
             echo "Publishing version $CURRENT_VERSION..."
+            mise exec --locked -- bun install --frozen-lockfile
+            # npm publish runs prepublishOnly (bun run validate) once before publishing.
             mise exec --locked -- npm publish --access public --provenance --loglevel verbose
           fi

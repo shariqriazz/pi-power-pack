@@ -5,18 +5,11 @@ import { CONFIG_DIR_NAME, getAgentDir, type Theme, type ThemeColor } from "@eare
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { sanitizeTerminalText } from "../shared/tui-dashboard.ts";
 
-/** Matches one OSC sequence (hyperlink/title). Excludes ESC so ST-terminated sequences stay bounded. */
-export const OSC_SEQUENCE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
-
-/** Strip CSI (colors/cursor) and OSC (hyperlink/title) escape sequences. */
-export function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(OSC_SEQUENCE, "");
-}
-
-export type JsonPrimitive = string | number | boolean | null;
+type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
-export type JsonObject = { [key: string]: JsonValue };
+type JsonObject = { [key: string]: JsonValue };
 
 export function isJsonObject(value: unknown): value is JsonObject {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -67,7 +60,7 @@ export const GLYPH = {
 export const SEP = " \u00b7 "; // ·
 export const ELLIPSIS = "\u2026"; // …
 
-export type Tone = "text" | "muted" | "dim" | "success" | "warning" | "error" | "running" | "accent";
+type Tone = "text" | "muted" | "dim" | "success" | "warning" | "error" | "running" | "accent";
 
 const THEME_ROLE: Partial<Record<Tone, ThemeColor>> = {
   text: "text",
@@ -160,7 +153,7 @@ export function isResourceRow(component: unknown): boolean {
   const c = component as { render?: (width: number) => string[]; children?: unknown };
   if (!c || typeof c.render !== "function" || Array.isArray(c.children)) return false;
   try {
-    return RESOURCE_HEADER_RE.test(stripAnsi(c.render(200).join("\n")));
+    return RESOURCE_HEADER_RE.test(sanitizeTerminalText(c.render(200).join("\n")));
   } catch {
     return false;
   }

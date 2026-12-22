@@ -84,7 +84,8 @@ for (const name of readdirSync(join(root, "skills"))) {
   }
 }
 
-for (const entry of manifest.pi?.themes ?? []) {
+const themeEntries = manifest.pi?.themes ?? [];
+for (const entry of themeEntries) {
   try {
     const theme = JSON.parse(readFileSync(resolve(root, entry), "utf8"));
     if (typeof theme.name !== "string" || !theme.name) errors.push(`Theme has no name: ${entry}`);
@@ -96,6 +97,26 @@ const changelogPath = manifest.pi?.changelogPath;
 if (changelogPath) {
   const target = resolve(root, changelogPath);
   if (!existsSync(target) || !statSync(target).isFile()) errors.push(`Missing changelog: ${changelogPath}`);
+}
+
+const lockfilePath = join(root, "package-lock.json");
+if (existsSync(lockfilePath)) {
+  try {
+    const lockfile = JSON.parse(readFileSync(lockfilePath, "utf8"));
+    if (lockfile.version !== manifest.version) {
+      errors.push(
+        `package-lock.json version (${lockfile.version}) does not match package.json version (${manifest.version})`,
+      );
+    }
+    const rootPackageVersion = lockfile.packages?.[""]?.version;
+    if (rootPackageVersion !== undefined && rootPackageVersion !== manifest.version) {
+      errors.push(
+        `package-lock.json packages[""].version (${rootPackageVersion}) does not match package.json version (${manifest.version})`,
+      );
+    }
+  } catch (error) {
+    errors.push(`Could not parse package-lock.json: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 const forbiddenExactNames = new Set([
@@ -135,7 +156,12 @@ try {
   for (const filename of packedFiles) {
     if (forbiddenPackPath(filename)) errors.push(`Forbidden runtime or secret file in package: ${filename}`);
   }
-  for (const entry of [...extensionEntries, ...skillEntries.map((entry) => `${entry}/SKILL.md`)]) {
+  for (const entry of [
+    ...extensionEntries,
+    ...skillEntries.map((entry) => `${entry}/SKILL.md`),
+    ...themeEntries,
+    ...(changelogPath ? [changelogPath] : []),
+  ]) {
     const normalized = entry.replace(/^\.\//, "");
     if (!packedFiles.includes(normalized)) errors.push(`Declared resource missing from package payload: ${normalized}`);
   }
