@@ -2,6 +2,7 @@ import type { ExtensionCommandContext, KeybindingsManager, Theme } from "@earend
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
+  configuredKeys,
   formatDurationMs,
   frameBottom,
   framedRow,
@@ -22,13 +23,6 @@ interface GoalDashboardOptions {
   getGoal(): GoalState | null;
   elapsedSeconds(goal: GoalState): number;
   formatTokens(tokens: number): string;
-}
-
-function configuredKeys(
-  keybindings: KeybindingsManager,
-  binding: Parameters<KeybindingsManager["getKeys"]>[0],
-): string {
-  return keybindings.getKeys(binding).join("/") || "unbound";
 }
 
 function statusState(status: GoalStatus): SemanticState {

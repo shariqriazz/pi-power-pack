@@ -13,6 +13,7 @@ import { formatElapsed, latestText, type SubagentSnapshot } from "../domain.ts";
 import { contextPercent, formatContextUtilization } from "../context-utilization.ts";
 import {
   clearFinished,
+  configuredKeys,
   dashboardRows,
   joinSides,
   meter,
@@ -23,10 +24,6 @@ import {
 import type { SubagentReadModel } from "../manager.ts";
 import { workOutcome, outcomeColor } from "../fusion.ts";
 import { buildLiveTranscriptLines, renderTranscriptItem } from "./transcript.ts";
-
-function configuredKeys(keybindings: KeybindingsManager, binding: Parameters<KeybindingsManager["getKeys"]>[0]) {
-  return keybindings.getKeys(binding).join("/") || "unbound";
-}
 
 function statusGlyph(snap: SubagentSnapshot, theme: Theme): string {
   switch (snap.status) {

@@ -14,9 +14,14 @@ import type {
   GoalStatus,
   GoalUpdateParams,
 } from "./types.ts";
-import { readSessionLines, RUNNING_SUBAGENTS, sessionKeyOf } from "../shared/session-published.ts";
+import {
+  INTERRUPT_REDIRECT_PENDING,
+  readSessionLines,
+  RUNNING_SUBAGENTS,
+  sessionKeyOf,
+} from "../shared/session-published.ts";
 
-const INTERRUPT_REDIRECT_KEY = "input-mode:interrupt-redirect";
+const INTERRUPT_REDIRECT_KEY = INTERRUPT_REDIRECT_PENDING;
 
 const STATUS_ONLY_TOOL_NAMES = new Set([
   "get_goal",

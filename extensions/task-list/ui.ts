@@ -2,6 +2,7 @@ import type { ExtensionCommandContext, KeybindingsManager, Theme } from "@earend
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
+  configuredKeys,
   frameBottom,
   framedRow,
   frameTop,
@@ -35,13 +36,6 @@ export interface TaskDashboardOptions {
   viewState?: TaskDashboardViewState;
   onStatus?(id: string, status: TaskStatus): void;
   onPriority?(id: string, priority: TaskPriority): void;
-}
-
-function configuredKeys(
-  keybindings: KeybindingsManager,
-  binding: Parameters<KeybindingsManager["getKeys"]>[0],
-): string {
-  return keybindings.getKeys(binding).join("/") || "unbound";
 }
 
 function statusColor(status: TaskStatus): "accent" | "success" | "error" | "muted" {

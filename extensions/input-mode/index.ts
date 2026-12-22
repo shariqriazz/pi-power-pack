@@ -6,10 +6,10 @@ import type {
   InputEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { INPUT_MODES, isInputMode, loadInputMode, saveInputMode, type InputMode } from "./config.ts";
-import { publishSessionLines, sessionKeyOf } from "../shared/session-published.ts";
+import { INTERRUPT_REDIRECT_PENDING, publishSessionLines, sessionKeyOf } from "../shared/session-published.ts";
 
 const STATUS_KEY = "input-mode";
-const INTERRUPT_REDIRECT_KEY = "input-mode:interrupt-redirect";
+const INTERRUPT_REDIRECT_KEY = INTERRUPT_REDIRECT_PENDING;
 type ModelInput = Parameters<ExtensionAPI["sendUserMessage"]>[0];
 
 interface InputModeExtensionOptions {
