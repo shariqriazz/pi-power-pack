@@ -1,6 +1,5 @@
 /**
- * Takeover UI for subagents (ported from v1, rendering from the synchronous
- * SubagentReadModel instead of live pi sessions):
+ * Takeover UI for subagents, rendering from the synchronous SubagentReadModel:
  * - SubagentDashboard: full popup (overlay) listing all subagents.
  * - TakeoverView: full interactive view of one subagent with an input line
  *   to steer/continue it.

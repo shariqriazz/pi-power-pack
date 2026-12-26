@@ -120,6 +120,8 @@ export function settlementDelivery(pi: ExtensionAPI): DeliverSettlement {
       active.clearHolds();
       return;
     }
+    // Pi does not yet pass an AbortSignal into agent_before_settle; holds still release on
+    // outcome="aborted", pending user messages, session switch/fork, or maxHoldMs.
     const signal = (event as { signal?: AbortSignal }).signal ?? ctx.signal;
     while (active.holds.size > 0 && !active.shuttingDown) {
       const now = Date.now();

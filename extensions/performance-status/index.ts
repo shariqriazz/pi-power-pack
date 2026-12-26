@@ -35,9 +35,10 @@ function values(metrics: GenerationMetrics, now = Date.now()) {
       : undefined;
   const estimatedTokens = metrics.streamedChars / 4;
   const outputTokens = metrics.exactOutputTokens ?? estimatedTokens;
-  // TPS is reported output tokens per second after the first streamed delta.
+  // TPS is reported output tokens per second after the first streamed delta;
+  // providers that count unstreamed reasoning in output tokens inflate final TPS.
   // TTFT runs from the provider HTTP call to that delta, so it covers provider
-  // latency, prefill, and any reasoning the provider does not stream.
+  // latency, prefill, and unstreamed reasoning.
   const generationSeconds = metrics.firstTokenAt
     ? Math.max(0, ((metrics.completedAt ?? now) - metrics.firstTokenAt) / 1_000)
     : undefined;
@@ -185,6 +186,8 @@ export default function performanceStatus(pi: ExtensionAPI) {
     metrics.completedAt ??= Date.now();
     const output = event.message.usage?.output;
     const interrupted = event.message.stopReason === "aborted" || event.message.stopReason === "error";
+    // Providers often report output: 0 on aborted/errored turns after streaming tokens;
+    // keep the streamed estimate instead of displaying "TPS 0 tok/s".
     if (typeof output === "number" && (output > 0 || !interrupted)) {
       metrics.exactOutputTokens = output;
     }

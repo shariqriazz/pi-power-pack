@@ -23,6 +23,7 @@ export interface SpawnUniversalPtyOptions {
 
 declare const Bun: any;
 
+// Bun's terminal API has no pause/resume, so spill growth under Bun is bounded by MAX_FULL_LOG_BYTES.
 class BunPtyAdapter implements UniversalPty {
   readonly pid: number;
   private readonly proc: any;

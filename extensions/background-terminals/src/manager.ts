@@ -75,6 +75,7 @@ function shellInvocation(command: string): { file: string; args: string[] } {
   return { file, args: ["-c", command] };
 }
 
+// Intentionally ref'd timer so dispose() finishes process-group teardown before Node exits.
 function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, milliseconds);
@@ -98,6 +99,7 @@ export class TerminalManager {
   constructor(environment: NodeJS.ProcessEnv = process.env, options: { maxFullLogBytes?: number } = {}) {
     this.environment = environment;
     this.maxFullLogBytes = Math.max(1, options.maxFullLogBytes ?? MAX_FULL_LOG_BYTES);
+    // mkdtempSync creates a mode-0700 directory on POSIX; spill files inside are mode-0600.
     this.spillDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bg-term-"));
     this.view = {
       list: () => this.list(),

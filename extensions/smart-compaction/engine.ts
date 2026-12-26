@@ -536,6 +536,8 @@ export function computeCompactionTokenCeiling(model: Model<Api>, config: SmartCo
   return modelMax;
 }
 
+// Anchor to HTTP/status prefixes so bare 401/402/403 substrings inside error payloads
+// do not falsely abort compaction as an auth/billing failure.
 const FATAL_HTTP_STATUS = /(?:^|\b(?:http|status(?:\s+code)?)\s*[:=]?\s*)(?:401|402|403)\b/;
 
 export function isFatalCompactionError(err: unknown): boolean {

@@ -207,7 +207,6 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
       }
     });
 
-    // Intercept manual /compact commands in interactive or RPC inputs
     pi.on("input", (event, ctx) => {
       const text = event.text.trim();
       if (text === "/compact" || text.startsWith("/compact ")) {
@@ -368,7 +367,6 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
       return;
     });
 
-    // Slash command: /compaction-model
     pi.registerCommand("compaction-model", {
       description: "Select or view the model used for smart context compaction (default: inherit).",
       handler: async (args: string, cmdCtx: ExtensionCommandContext) => {
@@ -443,7 +441,6 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
       },
     });
 
-    // Slash command: /smart-compaction
     pi.registerCommand("smart-compaction", {
       description: "Manage smart context compaction settings (enable/disable/status).",
       handler: async (args: string, cmdCtx: ExtensionCommandContext) => {

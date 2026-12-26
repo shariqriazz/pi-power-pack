@@ -55,6 +55,8 @@ export function capabilityExclusions(capability: SpawnTask["capability"]): strin
   }
 }
 
+// Classify session-only planning tools (e.g. task_list) here so restrictive child
+// profiles can use them without gaining unrelated write or execution authority.
 const READ_CAPABILITY_TOOLS = new Set([
   "read",
   "grep",
@@ -212,10 +214,10 @@ function createParentBridgeTools(task: SpawnTask): ToolDefinition[] {
 }
 
 /**
- * Resolve the generic model hint against the parent registry (v1 semantics):
- * "provider/model-id" is exact; a bare id prefers the inherited provider,
- * then must be unambiguous across providers. No hint inherits the parent
- * model; with nothing to inherit, the SDK default applies.
+ * Resolve the model hint against the parent registry: "provider/model-id" is
+ * exact; a bare id prefers the inherited provider, then must be unambiguous
+ * across providers. No hint inherits the parent model; with nothing to inherit,
+ * the SDK default applies.
  */
 export function resolvePiModel(
   registry: ModelRegistry,
@@ -269,7 +271,7 @@ export function lastAssistantMessage(messages: ReadonlyArray<unknown>, fromIndex
   return undefined;
 }
 
-/** Final assistant text output (last assistant message with text), v1 semantics. */
+/** Final assistant text output (last assistant message with text). */
 export function finalOutput(messages: ReadonlyArray<unknown>, fromIndex = 0): string {
   for (let i = messages.length - 1; i >= fromIndex; i--) {
     const msg = messages[i];
@@ -293,7 +295,7 @@ function safeJson(value: unknown): string | undefined {
   }
 }
 
-/** First non-empty line of a tool result-ish value (v1 liveToolPreview). */
+/** First non-empty line of a tool result-ish value. */
 function toolPreview(value: unknown): string | undefined {
   if (typeof value === "string") {
     return value

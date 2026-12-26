@@ -2056,8 +2056,8 @@ function setMode(mode: ViewMode): void {
   g.__piContextUsageTui?.requestRender?.(true);
 }
 
-// Test-only surface. Named exports are runtime-inert under Pi's jiti loader; this object
-// exists for the repo test suites (see docs/testing.md) and is not a stable public API.
+// Test-only surface. Named exports are runtime-inert under Pi's jiti loader;
+// this object exists for the repo test suite and is not a stable public API.
 export const internals = {
   // system-prompt parsing
   PROJECT_CONTEXT_RE,

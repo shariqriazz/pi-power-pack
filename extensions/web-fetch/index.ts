@@ -306,6 +306,7 @@ function request(
     const req = transport.request(
       url,
       {
+        // Bypass Node's keep-alive globalAgent so pooled sockets never skip guardedLookup SSRF checks.
         agent: false,
         method: "GET",
         headers: { ...headers, "Accept-Encoding": "gzip, deflate, br", ...(cookie ? { Cookie: cookie } : {}) },
@@ -407,6 +408,7 @@ export function decodeBody(bytes: Uint8Array, contentType: string): string {
       label = declared;
     } else {
       const head = Buffer.from(bytes.subarray(0, 4096)).toString("latin1");
+      // Sniff <meta charset> only on HTML/XHTML or generic payloads so JSON/Markdown is not mis-decoded.
       if (isHtml(contentType, head)) {
         label = /<meta[^>]+charset\s*=\s*["']?([\w:.-]+)/i.exec(head)?.[1] ?? "utf-8";
       }
@@ -454,6 +456,7 @@ export function htmlToMarkdown(html: string, baseUrl: string): string {
   try {
     return NodeHtmlMarkdown.translate(root.toString(), { codeFence }).trim();
   } catch (error) {
+    // Deeply nested HTML can overflow node-html-markdown's recursive stack.
     if (error instanceof RangeError) return root.structuredText.trim();
     throw error;
   }

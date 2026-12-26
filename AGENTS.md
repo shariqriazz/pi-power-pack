@@ -1,45 +1,38 @@
 # AGENTS.md
 
-## Project
-
-This public repository packages the user's Pi extensions as one suite, published as `pi-power-pack` (formerly `shariq-pi-extensions`) through npm and Git. Every extension lives under `extensions/` and is individually toggleable through `pi config`.
+`pi-power-pack` packages Pi extensions as one root npm/Git package (`extensions/<name>/index.ts`), individually toggleable via `pi config`.
 
 ## Commands
 
-- `mise install --locked` — install the pinned Bun and Node toolchains.
+- `mise install --locked` — install pinned Bun and Node toolchains.
 - `mise exec --locked -- bun install` — install locked dependencies.
-- `mise exec --locked -- bun fmt` — format the repository (`bunfig.toml`, print width 120).
-- `mise exec --locked -- bun run validate` — typecheck, check formatting, run runtime tests under Node, and validate package boundaries.
-- `mise exec --locked -- bun run pack:inspect` — inspect the package payload.
+- `mise exec --locked -- bun fmt` — format repository (`bunfig.toml`, width 120).
+- `mise exec --locked -- bun run validate` — typecheck, format check, Node test suite (`scripts/run-tests.mjs`), and package checks (`scripts/validate-package.mjs`).
+- `mise exec --locked -- bun run pack:inspect` — dry-run npm tarball file list.
 
-## Package boundaries
+## Non-obvious invariants
 
-- Declare every extension entrypoint explicitly in root `package.json#pi.extensions`; do not rely on directory auto-discovery.
-- Keep each extension under `extensions/<name>` in the single root package so `pi config` can enable or disable it individually. Do not create nested Pi packages for suite extensions.
-- Every directory under `extensions/` must have a README. Every declared extension needs a `*.test.ts` file; `scripts/run-tests.mjs` discovers them for `bun run validate`.
-- Keep `skills/background-terminals`, `skills/fusion`, and `skills/subagents` aligned with their extension APIs; Pi loads them from the package and install scripts must not copy them elsewhere.
-- Put third-party runtime modules in root `dependencies`. Pi-owned packages and `typebox` remain optional peer dependencies and pinned development dependencies.
-- When dependencies change, refresh both `bun.lock` (CI) and `package-lock.json` (Pi's npm-based Git installs) with `npm install --package-lock-only --ignore-scripts`.
-- Keep shared runtime helpers in `extensions/shared`; do not duplicate them across extensions, and delete shared modules nothing imports.
-- Keep tool names disjoint from Paseo's native tool catalog (`bg_*` for Background Terminals, `*subagent*` for Subagents); `extensions/shared/pi-contract.test.ts` guards against regressions.
-- Keep `extensions/goal` and `extensions/task-list` independent: Goals are explicitly created long-running objectives; Task List tracks multi-deliverable work and may coexist with a goal. Both use branch-local Pi session entries.
-- Classify new session-only planning tools explicitly in Subagents capability filtering (`extensions/subagents/src/backends/pi.ts`) so restrictive child profiles can use them without receiving unrelated write or execution authority.
-- Runtime state must use Pi's `getAgentDir()` or project `CONFIG_DIR_NAME`. Never hardcode a user home, checkout path, operating-system-specific package path, or active extension directory.
+- **Single root package:** Declare every extension entrypoint in `package.json#pi.extensions` (alphabetically sorted); never create nested packages under `extensions/`. Every `extensions/<name>` needs a `README.md` and `*.test.ts`.
+- **Bundled skills:** Keep `skills/{background-terminals,fusion,subagents}` aligned with their extensions; Pi loads them from the package — never copy them into `<agent-dir>/skills`.
+- **Dependencies & dual lockfiles:** Put third-party runtime modules in root `dependencies`; keep `@earendil-works/pi-*` and `typebox` as optional `peerDependencies` + pinned `devDependencies`. Refresh both `bun.lock` (CI) and `package-lock.json` (Pi's npm-based Git installs) via `npm install --package-lock-only --ignore-scripts` whenever dependencies or `version` change.
+- **Shared helpers & module isolation:** Move code to `extensions/shared/` only when multiple extensions share the contract, and delete unused modules. Because Pi loads each extension entrypoint as its own module instance, cross-extension state (`activity-dock.ts`, `settlement-delivery.ts`, `session-published.ts`) lives on process-wide `globalThis` registries keyed by session or UI so in-process subagents cannot clobber parent state.
+- **Paseo tool-name boundary:** Keep tool names disjoint from Paseo's native catalog (`bg_*` for Background Terminals, `*subagent*` for Subagents); guarded by `extensions/shared/pi-contract.test.ts`.
+- **Goals vs. Task List & subagent capabilities:** Keep `extensions/goal` and `extensions/task-list` independent (both use branch-local session entries). Classify new session-only planning tools in `READ_CAPABILITY_TOOLS` (`extensions/subagents/src/backends/pi.ts`) so restrictive child profiles can use them without gaining write/execute authority.
+- **Writable state & portability:** Use `getAgentDir()` or `CONFIG_DIR_NAME`, never install/home/checkout paths. Extension config files: `smart-compaction.json`, `input-mode.json`, `media-understanding.json`, `webp-images.json`, `subagents.json`.
+- **Model-facing text & tool exposure:** Tool descriptions, parameter descriptions, `promptSnippet`, and `promptGuidelines` ship on every turn — keep them short, one home per rule, no nudging reminders, and set `exposure` + `annotations` (see `docs/ARCHITECTURE.md`). Update companion guidance tests with wording changes.
+- **Releases & licenses:** Bump `package.json#version` (and `package-lock.json`) ONLY on functional changes; pushing a new version to `main` auto-publishes to npm with OIDC provenance (`.github/workflows/publish-npm.yml`). Preserve third-party license files beside covered code (`extensions/context-usage/LICENSE`).
 
-## Model-facing text
+## Module pointers
 
-Tool descriptions, parameter descriptions, `promptSnippet`, and `promptGuidelines` are sent on every request; see `docs/ARCHITECTURE.md#model-facing-text`. Keep them short, give each rule one home, and never add runtime reminders that push the model toward a tool. Set `exposure` and `annotations` on every new tool as described in `docs/EXTENSIONS.md#tool-exposure`. Tests that pin guidance wording live next to each extension; update them with the text.
+- `extensions/shared/` — cross-extension contracts (dock, settlement queue, session-published lines, bounded output, image I/O, model picker, TUI primitives, real-Pi contract tests).
+- `extensions/subagents/src/` — manager, in-process (`backends/pi.ts`) and RPC process (`backends/pi-process.ts`) runtimes, `child-bridge.ts`, `fusion.ts`, `handoff.ts`, `worktree.ts`.
+- `extensions/smart-compaction/` — `engine.ts`, `cached.ts`, `structured.ts`, `prompt.ts`, `config.ts` (`context_with_system` enforces byte ceilings after `webp-images` and `task-list` `context` hooks).
+- `scripts/` — `run-tests.mjs` and `validate-package.mjs`.
 
-## Secrets and generated state
+## Docs
 
-Never commit API keys, OAuth credentials, `.env`, `auth.json`, caches, sessions, logs, or `node_modules`. Smart Compaction settings belong in `smart-compaction.json`; Input Mode settings belong in `input-mode.json`; Media Understanding settings belong in `media-understanding.json`; WebP Images settings belong in `webp-images.json`.
+- `docs/ARCHITECTURE.md` — cross-extension contracts, tool exposure, runtime state, portability.
+- `docs/DEVELOPMENT.md` — validation, adding extensions, upgrading Pi, npm releases.
+- `docs/CHANGELOG.md` — release notes read by Pi via `package.json#pi.changelogPath`.
 
-## Validation and releases
-
-- Before committing package or manifest changes, run the root validation (`bun run validate`) and inspect the package payload. Preserve required license files beside the code they cover.
-- On functional changes, always bump the `version` in `package.json`. Pushing to `main` automatically triggers CI (`publish-npm.yml`) to validate and publish the new version to npm with OIDC provenance whenever the version is updated.
-- For Pi upgrades, follow `docs/DEVELOPMENT.md#upgrading-pi`; Pi's source checkout and changelog are the reference for extension API changes.
-
-## Documentation
-
-Update `README.md` for installation or package-surface changes, `docs/EXTENSIONS.md` for extension behavior, and `docs/DEVELOPMENT.md` for build or release workflow changes. Extension READMEs describe current behavior only; history belongs in Git.
+Automatically keep `README.md`, `AGENTS.md`, `docs/`, and affected `extensions/<name>/README.md` accurate in the same change whenever code, commands, invariants, operations, or settled decisions change, and prune obsolete lines. Extension READMEs describe current behavior only.

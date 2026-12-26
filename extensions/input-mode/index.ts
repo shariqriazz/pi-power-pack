@@ -9,7 +9,6 @@ import { INPUT_MODES, isInputMode, loadInputMode, saveInputMode, type InputMode 
 import { INTERRUPT_REDIRECT_PENDING, publishSessionLines, sessionKeyOf } from "../shared/session-published.ts";
 
 const STATUS_KEY = "input-mode";
-const INTERRUPT_REDIRECT_KEY = INTERRUPT_REDIRECT_PENDING;
 type ModelInput = Parameters<ExtensionAPI["sendUserMessage"]>[0];
 
 interface InputModeExtensionOptions {
@@ -83,6 +82,7 @@ export function createInputModeExtension(options: InputModeExtensionOptions = {}
       ctx.ui.notify(`Input mode: ${mode} — ${explanation}.`, "info");
     };
 
+    // Dedicated command because Pi has no extension API to add rows to /settings.
     pi.registerCommand("input-mode", {
       description: "Choose Enter behavior while the agent runs: steer, interrupt, or follow-up",
       getArgumentCompletions: (prefix) => {
@@ -95,7 +95,7 @@ export function createInputModeExtension(options: InputModeExtensionOptions = {}
     pi.on("session_start", (_event, ctx) => {
       pendingInterrupts.length = 0;
       unpublishRedirect?.();
-      unpublishRedirect = publishSessionLines(INTERRUPT_REDIRECT_KEY, sessionKeyOf(ctx), () =>
+      unpublishRedirect = publishSessionLines(INTERRUPT_REDIRECT_PENDING, sessionKeyOf(ctx), () =>
         pendingInterrupts.length > 0 ? ["pending"] : [],
       );
       if (ctx.hasUI) ui = ctx.ui;

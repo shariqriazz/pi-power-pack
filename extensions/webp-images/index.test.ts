@@ -313,7 +313,7 @@ test(
     // 4. Full view_image (without region) uses original source file (with @ prefix) to avoid double-lossy encode.
     const origPng = await scene(200, 100).png().toBuffer();
     fs.writeFileSync(path.join(dir, "diagram.png"), origPng);
-    const jpegCopy = await sharp(origPng).jpeg({ quality: 50 }).toBuffer();
+    const jpegCopy = await sharp(origPng).jpeg({ quality: 85 }).toBuffer();
     const app = harness(undefined, dir);
     const fullView = await app.hooks.get("tool_result")!(
       {

@@ -169,8 +169,7 @@ export type RunOutcome =
 /**
  * Normalized activity stream. Previews (`argsPreview`, `outputPreview`) are
  * pre-flattened single-line strings because the UI only ever renders one
- * sanitized line, which keeps three different native tool-result shapes out
- * of the interface.
+ * sanitized line, keeping native tool-result shapes out of the interface.
  */
 export type SubagentEvent =
   // lifecycle (a session can run multiple turns via send())
@@ -253,13 +252,13 @@ export interface SubagentSnapshot {
   readonly liveAssistant?: { readonly text: string; readonly thinking: string };
   readonly liveTools: ReadonlyArray<LiveToolState>;
   readonly queued: ReadonlyArray<QueuedMessage>;
-  /** Final text of the most recent completed run (v1 `finalOutput`). */
+  /** Final text of the most recent completed run. */
   readonly finalText: string;
   /** Count of finalized assistant messages (for check_subagent). */
   readonly turns: number;
 }
 
-/** Final text, or the live streaming buffer while a run is active (v1 `latestOutput`). */
+/** Final text, or the live streaming buffer while a run is active. */
 export function latestText(snap: SubagentSnapshot) {
   const live = snap.liveAssistant?.text.trim();
   if (live) return live;

@@ -9,7 +9,7 @@ export interface WorktreeInfo {
   repoRoot: string;
   path: string;
   branch: string;
-  /** Commit from which the isolated branch was created. Optional for v1 records. */
+  /** Commit from which the isolated branch was created. Optional for older archived records. */
   baseCommit?: string;
 }
 

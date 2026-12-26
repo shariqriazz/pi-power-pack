@@ -1,62 +1,39 @@
 # Development
 
-## Requirements
+## Setup and validation
 
-- mise
-- Pi at or above the version in `devDependencies`
-- platform build support for `@lydell/node-pty`
-
-Install the pinned toolchain and dependencies:
+Requires `mise`, Pi at or above the `devDependencies` version, and native build tooling for `@lydell/node-pty`.
 
 ```bash
 mise install --locked
 mise exec --locked -- bun install
-```
-
-## Validation
-
-```bash
 mise exec --locked -- bun fmt
 mise exec --locked -- bun run validate
 mise exec --locked -- bun run pack:inspect
 ```
 
-`validate` runs the TypeScript check, `bun fmt --check`, every `*.test.ts` file under `extensions/` with Node's test runner (including real-`AgentSession` contract tests and Paseo tool-collision guards in `extensions/shared/pi-contract.test.ts`), and `scripts/validate-package.mjs`. The package check confirms that declared extensions, skills, themes, and changelog exist, are sorted, have READMEs and tests, match `package-lock.json#version`, and that the npm payload contains no credentials, `.env` files, caches, databases, sessions, logs, or first-party tests.
+`bun run validate` runs `tsc --noEmit`, `bun fmt --check`, every `extensions/**/*.test.ts` file under Node (including real-`AgentSession` contract and Paseo tool-collision tests in `extensions/shared/pi-contract.test.ts`), and `scripts/validate-package.mjs`.
 
-`bun fmt` formats TypeScript, JavaScript, Markdown, JSON, and YAML with the settings in `bunfig.toml`. The bulk reformat commit is listed in `.git-blame-ignore-revs`; run `git config blame.ignoreRevsFile .git-blame-ignore-revs` to skip it in `git blame`.
+`scripts/validate-package.mjs` checks that declared extensions, skills, themes, and `docs/CHANGELOG.md` exist and are sorted, that every extension has a `README.md` and tests, that `package-lock.json#version` matches `package.json#version`, and that the npm tarball excludes tests, secrets, caches, logs, and session databases.
 
-Read the `pack:inspect` file list before committing a package change.
+To skip the bulk reformat commit in `git blame`, run `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
 
 ## Adding an extension
 
-1. Create `extensions/<name>/index.ts` and `extensions/<name>/README.md`.
-2. Import extension-owned code relatively, and `extensions/shared` only for behavior another extension already shares.
-3. Put third-party runtime modules in root `dependencies`.
-4. Add the entrypoint to `package.json#pi.extensions` in sorted order.
-5. For each tool, choose its `exposure` and `annotations` (see [Tool exposure](EXTENSIONS.md#tool-exposure)) and keep its model-facing text short (see [Model-facing text](ARCHITECTURE.md#model-facing-text)).
-6. Add focused tests and a section in `docs/EXTENSIONS.md`.
-7. Run both validations.
-
-Do not add nested package manifests or lockfiles under `extensions/`.
-
-## Runtime configuration
-
-Use `getAgentDir()` for user-level state and `CONFIG_DIR_NAME` for project-level Pi configuration. Never derive a writable location from `import.meta.url` or the install directory. Tests use temporary roots, fake environments, or local servers, never real credentials.
-
-## Skills paired with extensions
-
-`package.json#pi.skills` declares `skills/background-terminals`, `skills/fusion`, and `skills/subagents`, and Pi loads them from the installed package. Do not copy them into the agent directory. When a paired extension's tools or delivery behavior change, update its skill in the same change.
+1. Create `extensions/<name>/index.ts`, `extensions/<name>/README.md`, and focused `*.test.ts` tests.
+2. Add `"./extensions/<name>/index.ts"` to `package.json#pi.extensions` in sorted order (no nested `package.json` or lockfiles).
+3. Put third-party runtime modules in root `dependencies`; import `extensions/shared/` only for behavior already shared across extensions.
+4. Set `exposure` and `annotations` on every tool, keep model-facing text concise (see `docs/ARCHITECTURE.md`), and classify any new session-only planning tool in `extensions/subagents/src/backends/pi.ts`.
+5. Add a row to `README.md` and run `bun run validate` + `bun run pack:inspect`.
 
 ## Upgrading Pi
 
-1. Raise the `@earendil-works/pi-*` development dependencies, then run `mise exec --locked -- bun install` and `npm install --package-lock-only --ignore-scripts` to refresh both lockfiles.
-2. Read the Pi changelog for extension API changes, especially tool, event, and TUI changes.
-3. Run both validations, then load the working tree in Pi (`pi -ne -e ./extensions/<name>/index.ts`) to check commands and overlays that tests do not render.
+1. Bump `@earendil-works/pi-*` in `devDependencies`, then refresh both lockfiles with `mise exec --locked -- bun install` and `npm install --package-lock-only --ignore-scripts`.
+2. Review Pi's changelog for tool, event, and TUI API changes.
+3. Run `bun run validate` and smoke-test interactive commands/overlays in Pi (`pi -ne -e ./extensions/<name>/index.ts`).
 
 ## Releases
 
-GitHub hosts the source and npm distributes versioned releases. Any functional change bumps `package.json#version` (semantic versioning). Pushing to `main` runs `.github/workflows/ci.yml` and `.github/workflows/publish-npm.yml`; the publish workflow validates and publishes with npm trusted publishing and provenance whenever the version is not yet on npm.
+Bump `package.json#version` (and refresh `package-lock.json`) on functional changes and add an entry to `docs/CHANGELOG.md`. Pushing to `main` runs `.github/workflows/ci.yml` and `.github/workflows/publish-npm.yml`, which publishes to npm with OIDC provenance whenever the version is not yet on npm.
 
-After the publish run succeeds, confirm the release with `npm view pi-power-pack version` and update installed copies with `pi update --extensions`.
-
-An npm install follows published versions. An unpinned Git install follows `main`; pin a tag or commit to keep a machine on a known revision.
+Confirm publication with `npm view pi-power-pack version`, then update installed machines with `pi update --extensions`.
