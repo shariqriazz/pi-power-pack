@@ -65,7 +65,7 @@ import {
   type IsolationMode,
 } from "./src/config.ts";
 import { buildTaskPrompt, forkConversation, parseForkTurns } from "./src/context.ts";
-import { FUSION_LEAD_GUIDELINE, isFusionSkill, outcomeColor, workOutcome } from "./src/fusion.ts";
+import { fusionLeadGuideline, isFusionSkill, outcomeColor, workOutcome } from "./src/fusion.ts";
 import { createHandoffs } from "./src/handoff.ts";
 import { createFusionControls, samePair } from "./src/ui/fusion.ts";
 import {
@@ -711,10 +711,12 @@ export default function (pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     const options = event.systemPromptOptions;
     const lead = options.selectedTools.includes("spawn_subagent");
-    const fusion = lead && controls.config(ctx).fusion;
-    if (fusion && options.toolGuidelines.spawn_subagent) {
+    const config = lead ? controls.config(ctx) : undefined;
+    const fusion = Boolean(config?.fusion);
+    if (fusion && config && options.toolGuidelines.spawn_subagent) {
+      const leadRule = fusionLeadGuideline(config.fusionStrategy);
       options.toolGuidelines.spawn_subagent = options.toolGuidelines.spawn_subagent.map((guideline) =>
-        guideline === SUBAGENT_SPAWN_PROMPT_GUIDELINES[0] ? FUSION_LEAD_GUIDELINE : guideline,
+        guideline === SUBAGENT_SPAWN_PROMPT_GUIDELINES[0] ? leadRule : guideline,
       );
     }
     if (!fusion) options.skills = options.skills.filter((skill) => !isFusionSkill(skill.baseDir));
@@ -820,7 +822,11 @@ export default function (pi: ExtensionAPI) {
             params.message,
             {
               background: !!params.background,
-              preferDirect: !params.workstream && !params.background && samePair(ctx, config, pi.getThinkingLevel()),
+              preferDirect:
+                config.fusionStrategy === "delegate" &&
+                !params.workstream &&
+                !params.background &&
+                samePair(ctx, config, pi.getThinkingLevel()),
             },
             latestRecord,
             start,
@@ -1202,6 +1208,7 @@ export default function (pi: ExtensionAPI) {
             text: [
               `maxConcurrent=${config.maxConcurrent}`,
               `fusion=${config.fusion ? "on" : "off"}`,
+              ...(config.fusion ? [`fusionStrategy=${config.fusionStrategy}`] : []),
               ...tierLines,
               ...profileLines,
               ...personaLines,
@@ -1211,6 +1218,7 @@ export default function (pi: ExtensionAPI) {
         details: {
           maxConcurrent: config.maxConcurrent,
           fusion: config.fusion,
+          fusionStrategy: config.fusionStrategy,
           tiers: config.tiers,
           profiles: config.profiles,
           personas: config.personas,
@@ -1701,7 +1709,18 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("subagents", {
     description: "Inspect agents, peer messages, profiles, or configuration, or switch Fusion mode",
     getArgumentCompletions: (prefix) =>
-      ["agents", "clear", "peers", "profiles", "config", "fusion", "fusion on", "fusion off"]
+      [
+        "agents",
+        "clear",
+        "peers",
+        "profiles",
+        "config",
+        "fusion",
+        "fusion on",
+        "fusion off",
+        "fusion cascade",
+        "fusion delegate",
+      ]
         .filter((value) => value.startsWith(prefix.trim()))
         .map((value) => ({ value, label: value })),
     handler: async (args, ctx) => {
@@ -1730,13 +1749,30 @@ export default function (pi: ExtensionAPI) {
       }
       if (action === "fusion" || action.startsWith("fusion ")) {
         const value = action.slice("fusion".length).trim();
-        const enabled = () => controls.config(ctx).fusion;
         if (!value) {
           ctx.ui.notify(controls.summary(ctx), "info");
           return;
         }
+        if (value === "cascade" || value === "delegate") {
+          try {
+            const document = JSON.parse(loadConfigDocument("global", ctx.cwd)) as Record<string, unknown>;
+            document.fusionStrategy = value;
+            saveConfigDocument("global", ctx.cwd, JSON.stringify(document));
+            controls.refresh(ctx);
+            const overridden = controls.config(ctx).fusionStrategy !== value;
+            ctx.ui.notify(
+              overridden
+                ? `Saved Fusion strategy "${value}" globally, but this project or session overrides it`
+                : `Saved Fusion strategy "${value}" globally; applies from your next message.\n${controls.summary(ctx)}`,
+              overridden ? "warning" : "info",
+            );
+          } catch (error) {
+            ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+          }
+          return;
+        }
         if (value !== "on" && value !== "off") {
-          ctx.ui.notify("Use /subagents fusion on or off", "error");
+          ctx.ui.notify("Use /subagents fusion on | off | cascade | delegate", "error");
           return;
         }
         try {
@@ -1744,7 +1780,7 @@ export default function (pi: ExtensionAPI) {
           document.fusion = value === "on";
           saveConfigDocument("global", ctx.cwd, JSON.stringify(document));
           controls.refresh(ctx);
-          const overridden = enabled() !== (value === "on");
+          const overridden = controls.config(ctx).fusion !== (value === "on");
           ctx.ui.notify(
             overridden
               ? `Saved fusion ${value} globally, but this project or session overrides it`
@@ -1769,8 +1805,12 @@ export default function (pi: ExtensionAPI) {
         const config = controls.config(ctx);
         const entries = [
           {
-            label: `fusion: ${config.fusion ? "on" : "off"} · tiers`,
-            text: JSON.stringify({ fusion: config.fusion, tiers: config.tiers }, null, 2),
+            label: `fusion: ${config.fusion ? `on (${config.fusionStrategy})` : "off"} · tiers`,
+            text: JSON.stringify(
+              { fusion: config.fusion, fusionStrategy: config.fusionStrategy, tiers: config.tiers },
+              null,
+              2,
+            ),
           },
           ...Object.entries(config.profiles).map(([name, value]) => ({
             label: `profile: ${name}`,

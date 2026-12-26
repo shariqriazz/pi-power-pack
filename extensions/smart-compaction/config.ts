@@ -15,6 +15,8 @@ export interface SmartCompactionConfig {
   hardLimitTokens?: number;
   /** Optional ceiling on the estimated size of a request, for gateways that limit body size. */
   maxRequestBytes?: number;
+  /** Budget in tokens for carrying the user's own messages verbatim across compactions (default 6000; 0 disables). */
+  maxUserMessageTokens?: number;
   /**
    * Per-provider or per-model byte ceilings, for gateways that limit body size on some
    * upstreams only. Keys are either a bare provider id ("cliproxy-responses") or a
@@ -161,6 +163,11 @@ export function loadSmartCompactionConfig(file = smartCompactionConfigPath()): S
       ...(typeof raw.maxRequestBytes === "number" && Number.isFinite(raw.maxRequestBytes) && raw.maxRequestBytes > 0
         ? { maxRequestBytes: Math.floor(raw.maxRequestBytes) }
         : {}),
+      ...(typeof raw.maxUserMessageTokens === "number" &&
+      Number.isFinite(raw.maxUserMessageTokens) &&
+      raw.maxUserMessageTokens >= 0
+        ? { maxUserMessageTokens: Math.floor(raw.maxUserMessageTokens) }
+        : {}),
       ...(raw.maxRequestBytesByModel &&
       typeof raw.maxRequestBytesByModel === "object" &&
       !Array.isArray(raw.maxRequestBytesByModel)
@@ -198,6 +205,11 @@ export function saveSmartCompactionConfig(config: SmartCompactionConfig, file = 
       : {}),
     ...(typeof config.maxRequestBytes === "number" && config.maxRequestBytes > 0
       ? { maxRequestBytes: config.maxRequestBytes }
+      : {}),
+    ...(typeof config.maxUserMessageTokens === "number" &&
+    Number.isFinite(config.maxUserMessageTokens) &&
+    config.maxUserMessageTokens >= 0
+      ? { maxUserMessageTokens: Math.floor(config.maxUserMessageTokens) }
       : {}),
     ...(config.maxRequestBytesByModel && Object.keys(config.maxRequestBytesByModel).length > 0
       ? { maxRequestBytesByModel: config.maxRequestBytesByModel }

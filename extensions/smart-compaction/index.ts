@@ -15,6 +15,7 @@ import {
 } from "./config.ts";
 import { captureRequests } from "./cached.ts";
 import { measureMessages, omitOldestImages, resolveCompactionModel, runSmartCompaction } from "./engine.ts";
+import { DEFAULT_MAX_USER_MESSAGE_TOKENS } from "./user-messages.ts";
 
 const STATUS_KEY = "smart-compaction";
 
@@ -106,6 +107,7 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
       clearTimeout(timer);
     });
     pi.on("session_compact_failed", () => {
+      if (thresholdCompactionPending) compactedSinceLastRequest = true;
       compactionRequestedAt = undefined;
       thresholdCompactionPending = false;
       releaseRuns();
@@ -294,32 +296,42 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
       thresholdCompactionPending = true;
       runsStoppedWhileWaiting = 0;
       compactionRequestedAt = Date.now();
-      ctx.compact({
-        onComplete: () => {
-          if (token !== compactionToken) return;
-          runsStoppedWhileWaiting = 0;
-          compactionRequestedAt = undefined;
-          releaseRuns();
-          thresholdCompactionPending = false;
-          pi.sendUserMessage("Continue.", { deliverAs: "followUp" });
-        },
-        onError: (error) => {
-          if (token !== compactionToken) return;
-          compactionRequestedAt = undefined;
-          releaseRuns();
-          thresholdCompactionPending = false;
-          // Retrying on every request would abort each one; the next request
-          // is treated like one right after a compaction that did not help.
-          compactedSinceLastRequest = true;
-          // When Pi had nothing to summarize, the aborted run resumes, as it does
-          // when runs were stopped while waiting so their messages get answered.
-          const stopped = runsStoppedWhileWaiting > 0;
-          runsStoppedWhileWaiting = 0;
-          if (stopped || /nothing to compact|already compacted/i.test(error?.message ?? "")) {
+      try {
+        ctx.compact({
+          onComplete: () => {
+            if (token !== compactionToken) return;
+            runsStoppedWhileWaiting = 0;
+            compactionRequestedAt = undefined;
+            releaseRuns();
+            thresholdCompactionPending = false;
             pi.sendUserMessage("Continue.", { deliverAs: "followUp" });
-          }
-        },
-      });
+          },
+          onError: (error) => {
+            if (token !== compactionToken) return;
+            compactionRequestedAt = undefined;
+            releaseRuns();
+            thresholdCompactionPending = false;
+            // Retrying on every request would abort each one; the next request
+            // is treated like one right after a compaction that did not help.
+            compactedSinceLastRequest = true;
+            // When Pi had nothing to summarize, the aborted run resumes, as it does
+            // when runs were stopped while waiting so their messages get answered.
+            const stopped = runsStoppedWhileWaiting > 0;
+            runsStoppedWhileWaiting = 0;
+            if (stopped || /nothing to compact|already compacted/i.test(error?.message ?? "")) {
+              pi.sendUserMessage("Continue.", { deliverAs: "followUp" });
+            }
+          },
+        });
+      } catch {
+        // A synchronous rejection leaves no onError callback; avoid retrying on every step.
+        compactionRequestedAt = undefined;
+        thresholdCompactionPending = false;
+        compactedSinceLastRequest = true;
+        runsStoppedWhileWaiting = 0;
+        releaseRuns();
+        return undefined;
+      }
       return { compacting: true };
     };
 
@@ -533,6 +545,24 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
           cmdCtx.ui.notify(`Compaction hard limit set to: ${config.hardLimitTokens.toLocaleString()} tokens`, "info");
           return;
         }
+        if (setting === "user-messages") {
+          if (value === "off" || value === "0") {
+            config.maxUserMessageTokens = 0;
+          } else {
+            const tokens = Number(value?.replaceAll(",", ""));
+            if (!Number.isFinite(tokens) || tokens < 0) {
+              cmdCtx.ui.notify("Usage: /smart-compaction user-messages <tokens|off>", "warning");
+              return;
+            }
+            config.maxUserMessageTokens = Math.floor(tokens);
+          }
+          saveSmartCompactionConfig(config, options.configFile);
+          cmdCtx.ui.notify(
+            `Carried user messages: ${config.maxUserMessageTokens === 0 ? "off" : `${config.maxUserMessageTokens.toLocaleString()} tokens`}`,
+            "info",
+          );
+          return;
+        }
 
         let resolvedInfo = "inherit";
         let resolvedModelObj: { provider: string; id: string } | undefined;
@@ -591,6 +621,7 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
           `Thinking Level: ${currentThinkingDesc}`,
           `Summary Token Ceiling: ${maxTokensDesc}`,
           `Threshold: ${thresholdMode} (${thresholdDesc})`,
+          `Carried User Messages: ${(config.maxUserMessageTokens ?? DEFAULT_MAX_USER_MESSAGE_TOKENS) === 0 ? "off" : `${(config.maxUserMessageTokens ?? DEFAULT_MAX_USER_MESSAGE_TOKENS).toLocaleString()} tokens`}`,
           `Request Byte Ceiling: ${config.maxRequestBytes === undefined ? "off" : `${config.maxRequestBytes.toLocaleString()} bytes`}${
             config.maxRequestBytesByModel && Object.keys(config.maxRequestBytesByModel).length > 0
               ? `; per-model: ${Object.entries(config.maxRequestBytesByModel)
@@ -609,6 +640,7 @@ export function createSmartCompactionExtension(options: SmartCompactionExtension
           "  /smart-compaction threshold percent | hard | hybrid",
           "  /smart-compaction percent <1-100>",
           "  /smart-compaction hard-limit <tokens>",
+          "  /smart-compaction user-messages <tokens|off>",
           "  /smart-compaction max-bytes <bytes|off> [provider/model-pattern]",
           "  /compaction-model [inherit | <provider/model>]",
         ].join("\n");

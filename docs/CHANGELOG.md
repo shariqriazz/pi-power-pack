@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.0] - 2026-12-26
+
+- Smart Compaction — carried user messages: rebuilds the user's own typed messages verbatim from the active branch up to `firstKeptEntryId` and appends them outside model prose in `<user-messages>` (default `maxUserMessageTokens: 6000`, configurable via `/smart-compaction user-messages <tokens|off>`). Mechanically shortens long pastes before dropping oldest messages after the first, merges duplicates, escapes markup, honors `context_edit`, excludes synthetic/injected messages and host wrappers (`<skill>`, `<chat-history-summary>`, `<paseo-system>`, `<subagent_instructions>`), unwraps Paseo `<spoken-input>` without leaking transient speak-tool `<instruction>` tags, strips `<user-messages>` from `<previous-summary>`, and tightens standing-instruction and epistemic directives.
+- Smart Compaction — cached prefix, multi-repo Git state & retry hardening: restores captured agent-request prefix fields (`tools`, `system`, `instructions`, `systemInstruction`, leading `system`/`developer` items, and Google Gemini `contents`/`config` payloads) before verifying conversation turns verbatim; skips leading empty error assistant messages in `keptStart`; discovers Git worktree state across worked-in repositories when the session directory is not a repo (with `diff --stat` when truncated); and guards rejected compaction requests against per-turn retries on synchronous throws or `session_compact_failed`.
+- Subagents & Fusion — `cascade` strategy & sharper reviewer: adds `fusionStrategy` (`cascade` default, `delegate` available via `subagents.json`, `/fusion cascade|delegate|strategy`, and `/subagents fusion cascade|delegate`) with static cache-stable lead guidance per strategy, updates `skills/fusion/SKILL.md`, and sharpens `reviewer` to trace every explicit requirement first and end with `Not verified:`.
+
 ## [0.13.1] - 2026-12-22
 
 - Dependencies: update `sharp` to `^0.35.6`, `node-html-parser` to `^9.0.22`, and development/peer targets to Pi 1.11.0 (`@earendil-works/pi-*` `^1.11.0`), `typebox` `^1.4.12`, `typescript` `^7.1.2`, and `@types/node` `^26.6.12`.

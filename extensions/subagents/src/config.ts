@@ -8,11 +8,13 @@ export const CAPABILITY_MODES = ["read-only", "read-write", "execute", "all"] as
 export const ISOLATION_MODES = ["none", "worktree"] as const;
 export const RUNTIME_MODES = ["in-process", "process"] as const;
 export const TIERS = ["light", "medium", "heavy"] as const;
+export const FUSION_STRATEGIES = ["cascade", "delegate"] as const;
 
 export type CapabilityMode = (typeof CAPABILITY_MODES)[number];
 export type IsolationMode = (typeof ISOLATION_MODES)[number];
 export type RuntimeMode = (typeof RUNTIME_MODES)[number];
 export type Tier = (typeof TIERS)[number];
+export type FusionStrategy = (typeof FUSION_STRATEGIES)[number];
 
 /** Model and thinking level for one tier; unset fields inherit the parent session's. */
 export interface TierSetting {
@@ -60,6 +62,8 @@ export interface SubagentConfig {
   maxConcurrent: number;
   /** Adds the Fusion profiles and lets the main session delegate without being asked. */
   fusion: boolean;
+  /** How Fusion splits work: "cascade" builds on the warm lead; "delegate" hands settled builds to sidekick. */
+  fusionStrategy: FusionStrategy;
   /** Maximum tool-using turns before a Fusion implementer checks in. */
   fusionReviewTurns?: number;
   tiers: Partial<Record<Tier, TierSetting>>;
@@ -89,6 +93,7 @@ const BUILTIN_PROFILES: Record<string, AgentProfile> = {
 const DEFAULT_CONFIG: SubagentConfig = {
   maxConcurrent: 50,
   fusion: false,
+  fusionStrategy: "cascade",
   tiers: {},
   profiles: BUILTIN_PROFILES,
   personas: {},
@@ -203,6 +208,7 @@ function mergeConfig(base: SubagentConfig, raw: Record<string, unknown> | undefi
   return {
     maxConcurrent: boundedInt(raw.maxConcurrent, base.maxConcurrent, 1, 50),
     fusion: typeof raw.fusion === "boolean" ? raw.fusion : base.fusion,
+    fusionStrategy: enumValue(raw.fusionStrategy, FUSION_STRATEGIES) ?? base.fusionStrategy,
     fusionReviewTurns: boundedInt(raw.fusionReviewTurns, base.fusionReviewTurns ?? 40, 1, 1000),
     tiers: parseTiers(base.tiers, raw.tiers),
     profiles,
@@ -289,6 +295,9 @@ export function saveConfigDocument(scope: ConfigScope, cwd: string, text: string
   if (raw.fusion !== undefined && typeof raw.fusion !== "boolean") {
     throw new Error("fusion must be true or false.");
   }
+  if (raw.fusionStrategy !== undefined && !enumValue(raw.fusionStrategy, FUSION_STRATEGIES)) {
+    throw new Error(`fusionStrategy must be ${FUSION_STRATEGIES.join(" or ")}.`);
+  }
   if (
     raw.fusionReviewTurns !== undefined &&
     (!Number.isInteger(raw.fusionReviewTurns) ||
@@ -337,7 +346,12 @@ export function saveConfigDocument(scope: ConfigScope, cwd: string, text: string
 export function loadSubagentConfig(
   cwd: string,
   projectTrusted: boolean,
-  options: { resumable?: boolean; fusion?: boolean; tiers?: SubagentConfig["tiers"] } = {},
+  options: {
+    resumable?: boolean;
+    fusion?: boolean;
+    fusionStrategy?: FusionStrategy;
+    tiers?: SubagentConfig["tiers"];
+  } = {},
 ): SubagentConfig {
   const global = readJson(subagentConfigPath("global", cwd));
   const project = projectTrusted ? readJson(subagentConfigPath("project", cwd)) : undefined;
@@ -346,6 +360,7 @@ export function loadSubagentConfig(
   const base = fusion ? withFusionProfiles(DEFAULT_CONFIG) : DEFAULT_CONFIG;
   const config = mergeConfig(mergeConfig(base, global), project);
   config.fusion = fusion;
+  if (options.fusionStrategy) config.fusionStrategy = options.fusionStrategy;
   if (fusion && options.tiers) config.tiers = { ...config.tiers, ...options.tiers };
   if (fusion || !options.resumable) return config;
   const profiles = { ...config.profiles };

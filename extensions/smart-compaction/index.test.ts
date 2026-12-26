@@ -26,8 +26,10 @@ import {
   combineCompactionUsage,
   computeCompactionTokenCeiling,
   extractRepairableSummary,
+  extractWorkDirs,
   getDroppedProtectedFacts,
   getGitEngineeringState,
+  getSessionGitState,
   isFatalCompactionError,
   isGeneratedOrLockfile,
   measureMessages,
@@ -58,6 +60,15 @@ import {
 } from "./prompt.ts";
 import { createSmartCompactionExtension } from "./index.ts";
 import { selectStructuredTail, STRUCTURED_MAX_BYTES } from "./structured.ts";
+import {
+  carriedUserMessages,
+  cleanUserMessageText,
+  collectBranchUserMessages,
+  DEFAULT_MAX_USER_MESSAGE_TOKENS,
+  formatUserMessages,
+  mergeUserMessages,
+  USER_MESSAGES_NOTE,
+} from "./user-messages.ts";
 
 const DEFAULT_TEST_MODEL: Model<Api> = {
   id: "session-model",
@@ -2184,5 +2195,526 @@ describe("smart-compaction invariants", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  describe("carried user messages across compactions", () => {
+    const validSummaryWithoutConstraints = `## 1. Primary Goal & Nuanced Intent
+- **Objective**: Keep working on the repo.
+- **Constraints & Preferences**: (none)
+
+## 2. Progress Ledger
+### Done
+- [x] Finished step 1
+
+### In Progress
+- [ ] Step 2
+
+### Blocked / Open Issues
+- None
+
+## 3. Code Changes & In-Progress Snippets
+- **\`src/a.ts\`**: Edited.
+
+## 4. Errors, Root Causes & Fixes
+- None
+
+## 5. Key Decisions & Hypotheses
+- Kept changes minimal.
+
+## 6. Resume Anchor & Immediate Next Action
+- **Last State**: Ready for step 2.
+- **Next Concrete Step**: Run tests.`;
+
+    it("preserves standing user instructions verbatim across several compactions even when the summarizer drops them, and strips <user-messages> from <previous-summary>", async () => {
+      const STANDING_RULE = "Always use bun fmt and never push directly to main without asking.";
+      const seenPreviousSummaries: string[] = [];
+      const mockRegistry = makeTestRegistry(async (_m, context) => {
+        const prompt = (context.messages[0]?.content[0] as { text?: string })?.text ?? "";
+        const prevStart = prompt.indexOf("<previous-summary>");
+        if (prevStart >= 0) {
+          seenPreviousSummaries.push(prompt.slice(prevStart, prompt.indexOf("</previous-summary>", prevStart)));
+        }
+        return {
+          role: "assistant",
+          content: [{ type: "text", text: validSummaryWithoutConstraints }],
+          stopReason: "stop",
+          usage: {
+            input: 500,
+            output: 200,
+            totalTokens: 700,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+        };
+      });
+      const ctx = {
+        model: DEFAULT_TEST_MODEL,
+        modelRegistry: mockRegistry as any,
+        thinkingLevel: "medium" as const,
+        cwd: process.cwd(),
+      };
+
+      const branchEntries: any[] = [
+        {
+          type: "message",
+          id: "u1",
+          parentId: null,
+          timestamp: "2026-01-01T00:00:00Z",
+          message: { role: "user", content: [{ type: "text", text: STANDING_RULE }], timestamp: 1 },
+        },
+        {
+          type: "message",
+          id: "u2",
+          parentId: "u1",
+          timestamp: "2026-01-01T00:01:00Z",
+          message: { role: "user", content: [{ type: "text", text: "Fix the parser edge case." }], timestamp: 2 },
+        },
+        {
+          type: "message",
+          id: "u3-kept",
+          parentId: "u2",
+          timestamp: "2026-01-01T00:02:00Z",
+          message: { role: "user", content: [{ type: "text", text: "Kept after cut 1." }], timestamp: 3 },
+        },
+      ];
+
+      let previousSummary: string | undefined;
+      for (let cycle = 1; cycle <= 4; cycle++) {
+        const keptId = `u-kept-${cycle}`;
+        if (cycle > 1) {
+          branchEntries.push({
+            type: "message",
+            id: `u-extra-${cycle}`,
+            parentId: branchEntries.at(-1).id,
+            timestamp: `2026-01-01T00:0${cycle}:00Z`,
+            message: { role: "user", content: [{ type: "text", text: `Follow-up ${cycle}` }], timestamp: 10 + cycle },
+          });
+        }
+        branchEntries.push({
+          type: "message",
+          id: keptId,
+          parentId: branchEntries.at(-1).id,
+          timestamp: `2026-01-01T00:1${cycle}:00Z`,
+          message: { role: "user", content: [{ type: "text", text: `After cut ${cycle}` }], timestamp: 20 + cycle },
+        });
+
+        const result = await runSmartCompaction({
+          event: makeCompactEvent({
+            firstKeptEntryId: keptId,
+            messagesToSummarize: [{ role: "user", content: `Cycle ${cycle}`, timestamp: 30 + cycle }],
+            previousSummary,
+            branchEntries,
+          }),
+          ctx,
+          config: { version: 1, enabled: true, model: "inherit" },
+        });
+
+        assert.ok(result.summary.includes("<user-messages>"), `cycle ${cycle} must include <user-messages>`);
+        assert.ok(result.summary.includes(USER_MESSAGES_NOTE));
+        assert.ok(result.summary.includes(STANDING_RULE), `cycle ${cycle} must preserve standing rule verbatim`);
+        assert.ok(!result.summary.includes(`After cut ${cycle}`), `cycle ${cycle} must not repeat kept message`);
+        assert.ok((result.details?.carriedUserMessages ?? 0) >= 2);
+
+        branchEntries.push({
+          type: "compaction",
+          id: `comp-${cycle}`,
+          parentId: keptId,
+          timestamp: `2026-01-01T00:2${cycle}:00Z`,
+          summary: result.summary,
+          firstKeptEntryId: keptId,
+          tokensBefore: 40_000,
+          details: result.details,
+        });
+        previousSummary = result.summary;
+      }
+
+      assert.equal(seenPreviousSummaries.length, 3);
+      for (const prev of seenPreviousSummaries) {
+        assert.ok(
+          !prev.includes("<user-messages>"),
+          "previous-summary must strip <user-messages> so it is not duplicated",
+        );
+        assert.ok(!prev.includes(STANDING_RULE), "stripped previous summary must only hold model prose");
+      }
+      assert.equal(semanticSummary(previousSummary!).includes("<user-messages>"), false);
+    });
+
+    it("merges duplicates, keeps message 0 first, escapes markup, and mechanically shortens long pastes under budget", () => {
+      // Duplicate merging: first stays first; other duplicates move to newest slot.
+      assert.deepEqual(mergeUserMessages(["goal", "rule A", "rule B", "goal", "rule A"]), ["goal", "rule B", "rule A"]);
+
+      // Long paste shortened mechanically (head + tail), surrogate-safe, markup escaped.
+      const emojiPaste = `START <script>alert(1)</script> & ${"😀".repeat(3_000)} END_MARKER`;
+      const block = formatUserMessages([emojiPaste], DEFAULT_MAX_USER_MESSAGE_TOKENS);
+      assert.ok(block.includes("&lt;script&gt;alert(1)&lt;/script&gt; &amp;"));
+      assert.ok(block.includes("[... part of this message omitted ...]"));
+      assert.ok(block.includes("START"));
+      assert.ok(block.includes("END_MARKER"));
+      assert.equal(block, (block as string & { toWellFormed(): string }).toWellFormed());
+
+      // Budget limit: shrinks long pastes first, then drops oldest messages after index 0 while preserving index 0.
+      const many = [
+        "FIRST_GOAL_MUST_SURVIVE",
+        ...Array.from({ length: 40 }, (_, i) => `Middle message #${i + 1}: ${"x".repeat(400)}`),
+        "LATEST_INSTRUCTION_MUST_SURVIVE",
+      ];
+      const budgeted = formatUserMessages(many, 600);
+      assert.ok(budgeted.length <= 600 * 4, `expected <= 2400 chars, got ${budgeted.length}`);
+      assert.ok(budgeted.includes("FIRST_GOAL_MUST_SURVIVE"));
+      assert.ok(budgeted.includes("LATEST_INSTRUCTION_MUST_SURVIVE"));
+      assert.ok(budgeted.includes("[Some older messages are omitted here; the summary above covers them.]"));
+      assert.ok(!budgeted.includes("Middle message #1:"));
+
+      // Disabled when budget is 0.
+      assert.equal(formatUserMessages(["keep me"], 0), "");
+
+      // carriedUserMessages round-trips escaped markup cleanly.
+      const roundTripped = carriedUserMessages(`summary body${formatUserMessages(["use <a> & <b>"])}`);
+      assert.deepEqual(roundTripped, ["use <a> & <b>"]);
+    });
+
+    it("excludes injected/synthetic messages and honors context_edit while keeping user text after host wrappers", () => {
+      const branch: any[] = [
+        {
+          type: "message",
+          id: "u1",
+          parentId: null,
+          timestamp: "2026-01-01T00:00:00Z",
+          message: { role: "user", content: [{ type: "text", text: "Primary task" }], timestamp: 1 },
+        },
+        {
+          type: "custom_message",
+          id: "cm1",
+          parentId: "u1",
+          timestamp: "2026-01-01T00:00:01Z",
+          customType: "subagent-result",
+          content: "Subagent finished",
+          display: true,
+        },
+        {
+          type: "message",
+          id: "u-continue",
+          parentId: "cm1",
+          timestamp: "2026-01-01T00:00:02Z",
+          message: { role: "user", content: [{ type: "text", text: "Continue." }], timestamp: 2 },
+        },
+        {
+          type: "message",
+          id: "u-synth",
+          parentId: "u-continue",
+          timestamp: "2026-01-01T00:00:03Z",
+          message: {
+            role: "user",
+            content: [{ type: "text", text: "Synthetic injection" }],
+            synthetic: true,
+            timestamp: 3,
+          },
+        },
+        {
+          type: "message",
+          id: "u-skill-only",
+          parentId: "u-synth",
+          timestamp: "2026-01-01T00:00:04Z",
+          message: {
+            role: "user",
+            content: [{ type: "text", text: '<skill name="foo" location="/x/SKILL.md">body</skill>' }],
+            timestamp: 4,
+          },
+        },
+        {
+          type: "message",
+          id: "u-paseo",
+          parentId: "u-skill-only",
+          timestamp: "2026-01-01T00:00:05Z",
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "<chat-history-summary>\nOld log\n</chat-history-summary>\n\nUse strict mode on the new endpoint.",
+              },
+            ],
+            timestamp: 5,
+          },
+        },
+        {
+          type: "message",
+          id: "u-heart",
+          parentId: "u-paseo",
+          timestamp: "2026-01-01T00:00:06Z",
+          message: { role: "user", content: [{ type: "text", text: "<3 ship it" }], timestamp: 6 },
+        },
+        {
+          type: "message",
+          id: "u-deleted",
+          parentId: "u-heart",
+          timestamp: "2026-01-01T00:00:07Z",
+          message: { role: "user", content: [{ type: "text", text: "Omitted by context_edit" }], timestamp: 7 },
+        },
+        {
+          type: "context_edit",
+          id: "ce1",
+          parentId: "u-deleted",
+          timestamp: "2026-01-01T00:00:08Z",
+          targetId: "u-deleted",
+          replacement: null,
+        },
+        {
+          type: "message",
+          id: "u-kept",
+          parentId: "ce1",
+          timestamp: "2026-01-01T00:00:09Z",
+          message: { role: "user", content: [{ type: "text", text: "Kept verbatim after cut" }], timestamp: 8 },
+        },
+      ];
+
+      const collected = collectBranchUserMessages(branch, "u-kept");
+      assert.deepEqual(collected, ["Primary task", "Use strict mode on the new endpoint.", "<3 ship it"]);
+      assert.equal(cleanUserMessageText("<subagent_instructions>profile</subagent_instructions>"), "");
+      assert.equal(
+        cleanUserMessageText('<paseo-system version="1" kind="agent-message">child ping</paseo-system>'),
+        "",
+      );
+      assert.equal(
+        cleanUserMessageText(
+          "<spoken-input>\nKeep the CLI flags backwards-compatible.\n</spoken-input>\n<instruction>This message was spoken by the user. Respond using the speak tool only.</instruction>",
+        ),
+        "Keep the CLI flags backwards-compatible.",
+      );
+    });
+
+    it("rebuilds cleanly on forked and rewound branches and recovers pre-existing messages on already-compacted sessions", () => {
+      const sharedRoot: any[] = [
+        {
+          type: "message",
+          id: "u1",
+          parentId: null,
+          timestamp: "2026-01-01T00:00:00Z",
+          message: { role: "user", content: "Root instruction", timestamp: 1 },
+        },
+        {
+          type: "message",
+          id: "u2",
+          parentId: "u1",
+          timestamp: "2026-01-01T00:01:00Z",
+          message: { role: "user", content: "Shared step 2", timestamp: 2 },
+        },
+      ];
+
+      // Already-compacted branch (older checkpoint had NO <user-messages>): rebuilding from branch recovers u1 & u2!
+      const alreadyCompacted: any[] = [
+        ...sharedRoot,
+        {
+          type: "compaction",
+          id: "c1",
+          parentId: "u2",
+          timestamp: "2026-01-01T00:02:00Z",
+          summary: "## 1. Primary Goal\nLegacy checkpoint without user-messages",
+          firstKeptEntryId: "u2",
+          tokensBefore: 20_000,
+        },
+        {
+          type: "message",
+          id: "u3-branch-b",
+          parentId: "c1",
+          timestamp: "2026-01-01T00:03:00Z",
+          message: { role: "user", content: "Fork B direction", timestamp: 3 },
+        },
+        {
+          type: "message",
+          id: "u4-kept",
+          parentId: "u3-branch-b",
+          timestamp: "2026-01-01T00:04:00Z",
+          message: { role: "user", content: "Latest kept message", timestamp: 4 },
+        },
+      ];
+
+      // Even if previousSummary came from sibling Fork A, branchEntries drives the list so Fork A never leaks.
+      const siblingSummary = `old summary${formatUserMessages(["Root instruction", "Abandoned Fork A rule"])}`;
+      assert.deepEqual(collectBranchUserMessages(alreadyCompacted, "u4-kept", siblingSummary), [
+        "Root instruction",
+        "Shared step 2",
+        "Fork B direction",
+      ]);
+
+      // Rewound branch (cut right after u1): u2 and Fork B are gone.
+      const rewoundBranch = sharedRoot.slice(0, 2);
+      assert.deepEqual(collectBranchUserMessages(rewoundBranch, "u2"), ["Root instruction"]);
+    });
+  });
+
+  describe("cached prefix restoration, Google contents, empty keptStart, and multi-repo git state", () => {
+    it("restores captured prefix fields and leading system/developer messages while still verifying conversation turns", () => {
+      const captured = {
+        model: "gpt-6.3-astra",
+        tools: [{ name: "filtered_tool" }],
+        instructions: "agent-only instructions",
+        input: [
+          { role: "developer", content: "agent system prompt with <skill><name>fusion</name>" },
+          { role: "user", content: "turn 1" },
+          { role: "assistant", content: "reply 1" },
+        ],
+        max_output_tokens: 16_000,
+      };
+      const rebuilt = {
+        model: "gpt-6.3-astra",
+        tools: [{ name: "unfiltered_tool" }],
+        instructions: "different instructions",
+        input: [
+          { role: "developer", content: "summary system prompt with <skill><name>subagents</name>" },
+          { role: "user", content: "turn 1" },
+          { role: "assistant", content: "reply 1" },
+          { role: "user", content: "write checkpoint" },
+        ],
+        max_output_tokens: 8_000,
+      };
+      const extended = extendCapturedPayload(captured, rebuilt);
+      assert.ok(typeof extended === "object", `expected restored payload, got: ${String(extended)}`);
+      assert.deepEqual(extended.tools, captured.tools);
+      assert.equal(extended.instructions, captured.instructions);
+      assert.deepEqual((extended.input as any[])[0], captured.input[0]);
+      assert.equal(extended.max_output_tokens, 8_000);
+
+      // Conversation turn mismatch must still be rejected.
+      const badRebuilt = {
+        ...rebuilt,
+        input: [rebuilt.input[0], { role: "user", content: "TAMPERED turn 1" }, rebuilt.input[2], rebuilt.input[3]],
+      };
+      const rejected = extendCapturedPayload(captured, badRebuilt);
+      assert.equal(typeof rejected, "string");
+      assert.match(rejected as string, /message 1 differs/);
+    });
+
+    it("supports Google Gemini contents payloads with config prefix restoration and ignored output/abort fields", () => {
+      const captured = {
+        model: "gemini-4-neon",
+        contents: [{ role: "user", parts: [{ text: "hello" }] }],
+        config: {
+          systemInstruction: "agent system prompt",
+          tools: [{ functionDeclarations: [{ name: "read" }] }],
+          maxOutputTokens: 65_536,
+          thinkingConfig: { includeThoughts: true, thinkingLevel: "HIGH" },
+        },
+      };
+      const rebuilt = {
+        model: "gemini-4-neon",
+        contents: [
+          { role: "user", parts: [{ text: "hello" }] },
+          { role: "user", parts: [{ text: "write checkpoint" }] },
+        ],
+        config: {
+          systemInstruction: "different prompt",
+          maxOutputTokens: 16_000,
+          abortSignal: {},
+          thinkingConfig: { includeThoughts: true, thinkingLevel: "HIGH" },
+        },
+      };
+      const extended = extendCapturedPayload(captured, rebuilt);
+      assert.ok(typeof extended === "object", `expected Google payload to match, got: ${String(extended)}`);
+      assert.equal((extended.config as any).systemInstruction, "agent system prompt");
+      assert.deepEqual((extended.config as any).tools, captured.config.tools);
+      assert.equal((extended.config as any).maxOutputTokens, 16_000);
+    });
+
+    it("keptStart skips empty error assistant messages to find the first rendered kept message", () => {
+      const emptyErr: any = {
+        role: "assistant",
+        content: [],
+        stopReason: "error",
+        errorMessage: "upstream reset",
+        timestamp: 2,
+      };
+      const nextUser: any = { role: "user", content: [{ type: "text", text: "Retry please" }], timestamp: 3 };
+      const branch: any[] = [
+        {
+          type: "message",
+          id: "u1",
+          parentId: null,
+          timestamp: "t1",
+          message: { role: "user", content: "Start", timestamp: 1 },
+        },
+        { type: "message", id: "err1", parentId: "u1", timestamp: "t2", message: emptyErr },
+        { type: "message", id: "u2", parentId: "err1", timestamp: "t3", message: nextUser },
+      ];
+      const sent: any[] = [branch[0].message, emptyErr, nextUser];
+      const kept = keptStart(branch, "err1", sent);
+      assert.ok(kept, "keptStart should advance past empty error assistant message");
+      assert.equal(kept.text, "Retry please");
+      assert.equal(kept.count, 1);
+    });
+
+    it("getSessionGitState finds dirty repository from workDirs when session cwd is not a git repo", async () => {
+      const nonRepo = fs.mkdtempSync(path.join(os.tmpdir(), "smart-compaction-nonrepo-"));
+      const repo = fs.mkdtempSync(path.join(os.tmpdir(), "smart-compaction-workrepo-"));
+      try {
+        execFileSync("git", ["init", "-q"], { cwd: repo });
+        execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+        execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+        fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 1;\n");
+        execFileSync("git", ["add", "app.ts"], { cwd: repo });
+        execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
+        fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 2;\n");
+
+        const dirs = extractWorkDirs({ edited: [path.join(repo, "app.ts")] }, {}, [
+          {
+            role: "assistant",
+            content: [
+              { type: "toolCall", id: "c1", name: "bash", arguments: { command: `cd "${repo}" && git status` } },
+            ],
+            timestamp: 1,
+          } as any,
+        ]);
+        assert.ok(dirs.includes(repo));
+
+        const state = await getSessionGitState(nonRepo, dirs);
+        assert.equal(state.available, true);
+        assert.ok(state.files.some((f) => f.path.endsWith("app.ts") && path.isAbsolute(f.path)));
+        assert.match(state.patch, /Repository:/);
+        assert.match(state.patch, /export const v = 2/);
+      } finally {
+        fs.rmSync(nonRepo, { recursive: true, force: true });
+        fs.rmSync(repo, { recursive: true, force: true });
+      }
+    });
+
+    it("does not retry a synchronously rejected compaction request on every subsequent turn", async () => {
+      const { file, cleanup } = createTmpConfig();
+      try {
+        saveSmartCompactionConfig(
+          {
+            version: 1,
+            enabled: true,
+            model: "inherit",
+            thresholdMode: "hard",
+            hardLimitTokens: 1_000,
+          },
+          file,
+        );
+        const handlers = new Map<string, (event: any, ctx: any) => any>();
+        const fakePi: any = {
+          on: (event: string, fn: any) => handlers.set(event, fn),
+          registerCommand: () => {},
+          sendUserMessage: () => {},
+        };
+        createSmartCompactionExtension({ configFile: file })(fakePi);
+
+        let compactCalls = 0;
+        const fakeCtx: any = {
+          model: DEFAULT_TEST_MODEL,
+          getContextUsage: () => ({ tokens: 5_000, contextWindow: 200_000 }),
+          ui: { notify: () => {}, setStatus: () => {} },
+          compact: () => {
+            compactCalls++;
+            throw new Error("compaction rejected");
+          },
+        };
+        const bigMsg: any = { role: "user", content: "x".repeat(8_000), timestamp: 1 };
+        handlers.get("context")!({ messages: [bigMsg] }, fakeCtx);
+        handlers.get("context")!({ messages: [bigMsg] }, fakeCtx);
+        handlers.get("context")!({ messages: [bigMsg] }, fakeCtx);
+        assert.equal(compactCalls, 1, "rejected compaction must not be retried on every step");
+      } finally {
+        cleanup();
+      }
+    });
   });
 });

@@ -55,7 +55,11 @@ test("dependent Fusion dispatch reuses the sidekick and releases a held parent o
     getThinkingLevel: () => "high",
   } as never);
   try {
-    saveConfigDocument("global", cwd, JSON.stringify({ fusion: true, tiers: { medium: { model: "test/child" } } }));
+    saveConfigDocument(
+      "global",
+      cwd,
+      JSON.stringify({ fusion: true, fusionStrategy: "delegate", tiers: { medium: { model: "test/child" } } }),
+    );
     for (const fn of hooks.get("session_start")!) await fn({}, ctx);
     for (const fn of hooks.get("agent_start")!) await fn({}, ctx);
     const first = await tools
@@ -63,7 +67,7 @@ test("dependent Fusion dispatch reuses the sidekick and releases a held parent o
       .execute("1", { agent_type: "sidekick", message: "Build" }, undefined, undefined, ctx);
     const question = ask!("Which interface?");
     // Matching the lead during an active handoff must never authorize a second writer.
-    saveConfigDocument("global", cwd, JSON.stringify({ fusion: true }));
+    saveConfigDocument("global", cwd, JSON.stringify({ fusion: true, fusionStrategy: "delegate" }));
     await assert.rejects(
       tools
         .get("spawn_subagent")
@@ -73,7 +77,11 @@ test("dependent Fusion dispatch reuses the sidekick and releases a held parent o
         }),
       /running under different settings/,
     );
-    saveConfigDocument("global", cwd, JSON.stringify({ fusion: true, tiers: { medium: { model: "test/child" } } }));
+    saveConfigDocument(
+      "global",
+      cwd,
+      JSON.stringify({ fusion: true, fusionStrategy: "delegate", tiers: { medium: { model: "test/child" } } }),
+    );
     const settle = hooks.get("agent_before_settle")![0];
     assert.equal(await settle({ entries: [], outcome: "completed" }, ctx), undefined);
     await tools.get("reply_subagent_question").execute("2", { reply: "Use v2" });
@@ -488,20 +496,37 @@ test("fusion mode swaps the lead's delegation rule and shows the fusion skill on
     await command("off", ctx);
     assert.deepEqual(run(["spawn_subagent"]).skills, ["other"]);
     await command("reset", ctx);
-    const lead = run(["read", "spawn_subagent"]);
-    assert.match(lead.guidelines, /explicit request to delegate/);
+
+    // Default strategy is cascade: lead works in warm context, sidekick for parallel/stuck, bounded reviewer.
+    const cascadeLead = run(["read", "spawn_subagent"]);
+    assert.match(cascadeLead.guidelines, /cascade strategy/);
+    assert.match(cascadeLead.guidelines, /Investigate, design, implement and test in this warm session/);
+    assert.match(cascadeLead.guidelines, /after two failed fixes for the same problem/);
+    assert.match(cascadeLead.guidelines, /run reviewer once/);
+    assert.match(cascadeLead.guidelines, /wrong result looks plausible/);
+    assert.doesNotMatch(cascadeLead.guidelines, /only when the user asks to delegate/);
+    assert.match(cascadeLead.guidelines, /instead of polling wait_subagent/);
+    assert.deepEqual(cascadeLead.skills, ["fusion", "other"]);
+
+    // Switching to delegate via /fusion delegate swaps to the delegate-first guideline.
+    await command("delegate", ctx);
+    const delegateLead = run(["read", "spawn_subagent"]);
+    assert.match(delegateLead.guidelines, /delegate strategy/);
+    assert.match(delegateLead.guidelines, /explicit request to delegate/);
     assert.match(
-      lead.guidelines,
+      delegateLead.guidelines,
       /results you report or act on; a feature that computes metrics is still a sidekick build/,
     );
-    assert.match(lead.guidelines, /settled implementation and its narrow checks.*agent_type sidekick/);
-    assert.match(lead.guidelines, /wrong result looks plausible.*you draw and check the conclusions/);
-    assert.doesNotMatch(lead.guidelines, /only when the user asks to delegate/);
-    assert.match(lead.guidelines, /instead of polling wait_subagent/);
-    assert.deepEqual(lead.skills, ["fusion", "other"]);
+    assert.match(delegateLead.guidelines, /settled implementation and its narrow checks.*agent_type sidekick/);
+    assert.match(delegateLead.guidelines, /wrong result looks plausible.*you draw and check the conclusions/);
+    assert.doesNotMatch(delegateLead.guidelines, /only when the user asks to delegate/);
+
+    // Switching back via /fusion strategy cascade restores cascade.
+    await command("strategy cascade", ctx);
+    assert.match(run(["read", "spawn_subagent"]).guidelines, /cascade strategy/);
 
     assert.deepEqual(run(["read", "bash"]).skills, ["other"]);
-    assert.match(lead.guidelines, /Respect solo requests, read-only limits/);
+    assert.match(cascadeLead.guidelines, /Respect solo requests, read-only limits/);
   } finally {
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previous;

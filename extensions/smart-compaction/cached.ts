@@ -122,6 +122,20 @@ export interface KeptStart {
   count: number;
 }
 
+function isEmptyRenderedMessage(message: ReturnType<typeof convertToLlm>[number]): boolean {
+  const content = (message as any).content;
+  if (typeof content === "string") return content.trim().length === 0;
+  if (Array.isArray(content)) {
+    return content.every(
+      (block: any) =>
+        !block ||
+        (block.type === "text" && typeof block.text === "string" && block.text.trim().length === 0) ||
+        block.type === "thinking",
+    );
+  }
+  return true;
+}
+
 export function keptStart(
   branchEntries: readonly SessionEntry[],
   firstKeptEntryId: string,
@@ -140,7 +154,11 @@ export function keptStart(
     if (at >= 0) break;
   }
   if (at < 0) return undefined;
-  const previews = convertToLlm(sent.slice(at)).map(preview);
+  const converted = convertToLlm(sent.slice(at));
+  // Skip leading empty/aborted/error assistant shells (e.g. content: []) that providers omit anyway.
+  let offset = 0;
+  while (offset < converted.length && isEmptyRenderedMessage(converted[offset]!)) offset++;
+  const previews = converted.slice(offset).map(preview);
   const text = previews[0];
   if (!text) return undefined;
   return { text, fromEnd: previews.filter((value) => value === text).length, count: previews.length };
@@ -192,6 +210,7 @@ export function cachedInstruction(options: {
     `Stop working on the task and do not call any tools. Write a context checkpoint of the conversation above for the agent that will continue this work. It will read your checkpoint followed by the last ${kept.count} messages of this conversation, which stay in context verbatim.`,
     `The kept messages start with the message that begins with the text in ${KEPT_OPEN} below.${repeated}${toolCalls}\n\n${KEPT_OPEN}\n${options.sanitize(kept.text)}\n${KEPT_CLOSE}`,
     "Cover only the conversation before that message, as if it ended right there. Work from that message on, including its tool calls, their results, and later replies, has not happened as far as the checkpoint knows: leave it out, or record it as the next step only if it was already planned.",
+    "Blocks appended after an earlier checkpoint (user messages, read/touched file lists, dirty files, lockfiles/assets, diff, and running terminals or subagents) are regenerated automatically and must not be copied.",
     options.systemPrompt,
     ...(options.facts.length > 0
       ? [`${FACTS_OPEN}\n${options.facts.map(options.sanitize).join("\n")}\n${FACTS_CLOSE}`]
@@ -204,11 +223,24 @@ export function cachedInstruction(options: {
   return sections.join("\n\n");
 }
 
-const OUTPUT_LIMIT_FIELDS = new Set(["max_tokens", "max_output_tokens", "max_completion_tokens"]);
+const OUTPUT_LIMIT_FIELDS = new Set(["max_tokens", "max_output_tokens", "max_completion_tokens", "maxOutputTokens"]);
+// Prefix fields that another extension or host may modify on agent requests only.
+const PREFIX_FIELDS = new Set(["tools", "system", "instructions", "systemInstruction", "system_instruction"]);
+const GOOGLE_CONFIG_PREFIX_FIELDS = new Set(["tools", "systemInstruction", "system_instruction"]);
+const GOOGLE_CONFIG_IGNORED_FIELDS = new Set(["maxOutputTokens", "max_output_tokens", "abortSignal"]);
 
 function stable(value: unknown): string {
   // Cache breakpoints move to the newest message on every request; they are not cached content.
   return JSON.stringify(value, (key, field) => (key === "cache_control" ? undefined : field)) ?? "undefined";
+}
+
+function stableGoogleConfig(config: Record<string, unknown>): string {
+  const filtered: Record<string, unknown> = {};
+  for (const key of Object.keys(config).sort()) {
+    if (GOOGLE_CONFIG_IGNORED_FIELDS.has(key)) continue;
+    filtered[key] = config[key];
+  }
+  return stable(filtered);
 }
 
 /** Where two serialized values first differ, with a little of each from there. */
@@ -223,30 +255,65 @@ function isTrailingEffort(item: unknown): boolean {
   return isPlainObject(item) && (item.role === "system" || item.type === "configuration_update");
 }
 
+function leadingSystemCount(items: readonly unknown[]): number {
+  let count = 0;
+  while (count < items.length) {
+    const item = items[count];
+    if (!isPlainObject(item) || (item.role !== "system" && item.role !== "developer")) break;
+    count++;
+  }
+  return count;
+}
+
 /**
- * The rebuilt payload, completed with top-level fields only the captured request
- * had (added by extensions earlier in the request chain), when it repeats the
- * captured request exactly up to its new items; otherwise where it differs.
+ * The rebuilt payload with the captured agent request's prefix restored (tools,
+ * system instructions, leading system/developer messages, and top-level fields
+ * added by extensions earlier in the request chain) when every conversation turn
+ * repeats the captured request verbatim up to its new items; otherwise where it differs.
  */
 export function extendCapturedPayload(captured: Payload, rebuilt: unknown): Payload | string {
   if (!isPlainObject(rebuilt)) return "the provider payload is not an object";
-  const key = ["input", "messages"].find((field) => Array.isArray(captured[field]));
+  const key = ["input", "messages", "contents"].find((field) => Array.isArray(captured[field]));
   if (!key) return "the last request has no message list";
   const payload: Payload = { ...rebuilt };
+  for (const field of PREFIX_FIELDS) {
+    if (field in captured) payload[field] = captured[field];
+    else delete payload[field];
+  }
+  if (key === "contents" && isPlainObject(captured.config) && isPlainObject(payload.config)) {
+    const nextConfig: Record<string, unknown> = { ...payload.config };
+    for (const field of GOOGLE_CONFIG_PREFIX_FIELDS) {
+      if (field in captured.config) nextConfig[field] = captured.config[field];
+      else delete nextConfig[field];
+    }
+    payload.config = nextConfig;
+  }
   for (const field of Object.keys(captured)) if (!(field in payload)) payload[field] = captured[field];
   for (const field of new Set([...Object.keys(captured), ...Object.keys(payload)])) {
     if (field === key || OUTPUT_LIMIT_FIELDS.has(field)) continue;
+    if (key === "contents" && field === "config" && isPlainObject(captured.config) && isPlainObject(payload.config)) {
+      const [before, after] = [stableGoogleConfig(captured.config), stableGoogleConfig(payload.config)];
+      if (before !== after) return differs(`request field "config"`, before, after);
+      continue;
+    }
     const [before, after] = [stable(captured[field]), stable(payload[field])];
     if (before !== after) return differs(`request field "${field}"`, before, after);
   }
   const before = captured[key] as unknown[];
-  const after = payload[key];
-  if (!Array.isArray(after)) return `the request has no "${key}" list`;
+  const rawAfter = payload[key];
+  if (!Array.isArray(rawAfter)) return `the request has no "${key}" list`;
+  const leadingBefore = key === "contents" ? 0 : leadingSystemCount(before);
+  const leadingAfter = key === "contents" ? 0 : leadingSystemCount(rawAfter);
+  const after =
+    leadingBefore > 0 || leadingAfter > 0
+      ? [...before.slice(0, leadingBefore), ...rawAfter.slice(leadingAfter)]
+      : rawAfter;
+  payload[key] = after;
   let end = before.length;
   // The active effort rides after the cache breakpoint and moves behind new turns.
-  while (end > 0 && isTrailingEffort(before[end - 1])) end--;
+  while (end > leadingBefore && isTrailingEffort(before[end - 1])) end--;
   if (after.length <= end) return "the request is not longer than the last one";
-  for (let index = 0; index < end; index++) {
+  for (let index = leadingBefore; index < end; index++) {
     const [was, now] = [stable(before[index]), stable(after[index])];
     if (was !== now) return differs(`message ${index}`, was, now);
   }

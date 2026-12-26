@@ -17,11 +17,12 @@ The summarizer aims for about 1,500 words. On a later compaction the previous ch
 
 After the model's text, the extension appends sections it computes itself:
 
+- the user's own typed messages (`<user-messages>`), rebuilt verbatim from the active branch up to the compaction cut (excluding messages kept verbatim after the cut, `custom_message` injections, synthetic resume nudges, and host wrapper boilerplate). Duplicates are merged, markup is escaped, and the block fits within `maxUserMessageTokens` (default 6,000 tokens; `0` disables) by mechanically shortening long pastes (head and tail) first and then dropping the oldest messages after the first;
 - files read and files written or edited, accumulated across compactions in recency order and capped at the 40 most recently read and 60 most recently changed;
-- uncommitted files from `git status`, with lockfiles, minified bundles, and build output listed separately and kept out of the diff;
+- uncommitted files from `git status`, with lockfiles, minified bundles, and build output listed separately and kept out of the diff; when the session directory is not a repository, the most recently worked-in repository (preferring one with uncommitted changes) is used, and up to two other dirty repositories worked in are included with absolute paths;
 - running background terminals, so the next turn does not start a duplicate server;
 - background subagents that have not reported back, with a note not to poll, relaunch, or duplicate them;
-- a bounded uncommitted diff (16,000 characters, shared across files) with previews of untracked files, or a marker when worktree state is unavailable.
+- a bounded uncommitted diff (16,000 characters, shared across files, with `diff --stat` when truncated) with previews of untracked files, or a marker when worktree state is unavailable.
 
 ## Validation and retries
 
@@ -43,7 +44,7 @@ When the transcript does not fit one summarizer request, it is summarized in str
 
 The first attempt sends the live conversation again exactly as the last request sent it (system prompt, tools, and every message in full) and asks for the checkpoint as the next turn. The provider reads almost all of it from its prompt cache, and the summarizer sees full tool output, reasoning, and images instead of excerpts. The instruction quotes the start of the first kept message, and the checkpoint covers only what came before it.
 
-It applies when the last request was the session model's own, under five minutes ago, the summarizer is that model, the conversation has only grown since, the compaction is not for a context overflow, and the conversation is under `maxRequestBytes`. The cache matches only at the session's thinking level, so with a configured `thinkingLevel` other than `inherit` the attempts above run instead. Before anything is sent, the rebuilt request must repeat the last one field for field and message for message up to its new part. When any condition fails, or the checkpoint fails validation, the attempts above run as before. `details.cachedRequest` records whether the cached conversation was used, its cache-read and other input tokens, or why it was not.
+It applies when the last request was the session model's own, under five minutes ago, the summarizer is that model, the conversation has only grown since, the compaction is not for a context overflow, and the conversation is under `maxRequestBytes`. The cache matches only at the session's thinking level, so with a configured `thinkingLevel` other than `inherit` the attempts above run instead. Before anything is sent, the rebuilt request restores the captured agent request's prefix (tools, system instructions, and leading system/developer items, including Google `contents`/`config` payloads) so agent-only extension or host filters do not break the cache, and then verifies that every conversation turn repeats the last request verbatim up to its new part. Leading empty error assistant entries are skipped when locating the kept-start text. When any condition fails, or the checkpoint fails validation, the attempts above run as before. `details.cachedRequest` records whether the cached conversation was used, its cache-read and other input tokens, or why it was not.
 
 ### Structured tail
 
@@ -80,6 +81,7 @@ Compacting stops the agent, and Pi would otherwise start a new run for any messa
 - `/smart-compaction threshold percent | hard | hybrid`
 - `/smart-compaction percent <1-100>`
 - `/smart-compaction hard-limit <tokens>`
+- `/smart-compaction user-messages <tokens|off>`
 - `/smart-compaction max-bytes <bytes|off> [provider/model-pattern]`
 
 ## Configuration
@@ -98,7 +100,7 @@ Settings live in `<agent-dir>/smart-compaction.json`:
 }
 ```
 
-`maxSummaryTokens` is optional. Without it, the summary may use the model's full output limit. `maxRequestBytes` is optional and off by default, and `maxRequestBytesByModel` scopes it per provider or model pattern:
+`maxSummaryTokens` is optional. Without it, the summary may use the model's full output limit. `maxUserMessageTokens` defaults to `6000` (`0` disables carrying `<user-messages>`). `maxRequestBytes` is optional and off by default, and `maxRequestBytesByModel` scopes it per provider or model pattern:
 
 ```json
 "maxRequestBytesByModel": {

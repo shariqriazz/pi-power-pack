@@ -45,6 +45,7 @@ import {
   type StructuredTail,
   type ToolDefinitionSource,
 } from "./structured.ts";
+import { collectBranchUserMessages, DEFAULT_MAX_USER_MESSAGE_TOKENS, formatUserMessages } from "./user-messages.ts";
 
 // Extended 10-minute timeout for large context prefills (up to 1M+ tokens on Gemini/Claude)
 export const COMPACTION_TIMEOUT_MS = 10 * 60 * 1000;
@@ -56,6 +57,7 @@ export interface DirtyFileState {
 
 export interface GitEngineeringState {
   available: boolean;
+  rootDir?: string;
   files: DirtyFileState[];
   patch: string;
   lockfilesAndGeneratedAssets: string[];
@@ -93,6 +95,8 @@ export interface SmartCompactionDetails {
   structuredMessages?: number;
   structuredBytes?: number;
   retainedIdentifiersAppended?: number;
+  /** Number of user messages carried verbatim in `<user-messages>`. */
+  carriedUserMessages?: number;
   durationMs: number;
   timestamp: number;
 }
@@ -281,7 +285,8 @@ function patchChunkPath(chunk: string): string | undefined {
   return untrackedMatch?.[1];
 }
 
-function truncatePatch(text: string, files: DirtyFileState[]): string {
+function truncatePatch(text: string, files: DirtyFileState[], diffStat = ""): string {
+  if (!text && files.length === 0) return "";
   const inventory = files.map((file) => `${file.status} ${file.path}`).join("\n");
   const inventoryBlock = `## Changed-file inventory\n${inventory}\n`;
   if (inventoryBlock.length >= DIRTY_PATCH_CHARS) {
@@ -290,16 +295,21 @@ function truncatePatch(text: string, files: DirtyFileState[]): string {
   }
   if (text.length + inventoryBlock.length <= DIRTY_PATCH_CHARS) return `${inventoryBlock}\n${text}`;
 
+  const statBlock = diffStat.trim() ? `## Diff stat\n${diffStat.trim()}\n\n` : "";
+  const headerBlock =
+    inventoryBlock.length + statBlock.length + 121 <= DIRTY_PATCH_CHARS
+      ? `${inventoryBlock}\n${statBlock}`
+      : `${inventoryBlock}\n`;
   const chunks = text.split(/(?=^diff --git )/m).filter((chunk) => chunk.trim());
-  const remaining = Math.max(0, DIRTY_PATCH_CHARS - inventoryBlock.length - 80);
+  const remaining = Math.max(0, DIRTY_PATCH_CHARS - headerBlock.length - 80);
   if (chunks.length === 0 || remaining === 0) {
-    return `${inventoryBlock}\n[Patch bodies omitted: ${text.length} characters exceeded the shared budget.]`;
+    return `${headerBlock}[Patch bodies omitted: ${text.length} characters exceeded the shared budget.]`;
   }
 
   const labels = chunks.map((chunk) => `[Patch excerpt: ${patchChunkPath(chunk) ?? "combined patch section"}]`);
   const labelCharacters = labels.reduce((total, label) => total + label.length + 2, 0);
   if (labelCharacters >= remaining) {
-    return `${inventoryBlock}\n[Patch bodies omitted: ${text.length} characters exceeded the shared budget.]`;
+    return `${headerBlock}[Patch bodies omitted: ${text.length} characters exceeded the shared budget.]`;
   }
   const markerReserve = chunks.length * 80;
   const bodyBudget = Math.floor(Math.max(0, remaining - labelCharacters - markerReserve) / chunks.length);
@@ -310,7 +320,7 @@ function truncatePatch(text: string, files: DirtyFileState[]): string {
     const half = Math.floor(bodyBudget / 2);
     return `${header}${chunk.slice(0, half).trimEnd()}\n[... ${chunk.length - half * 2} characters omitted ...]\n${chunk.slice(-half).trimStart()}`;
   });
-  return `${inventoryBlock}\n${excerpts.join("\n\n")}`;
+  return `${headerBlock}${excerpts.join("\n\n")}`;
 }
 
 async function runGit(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
@@ -414,16 +424,125 @@ export async function getGitEngineeringState(cwd?: string, signal?: AbortSignal)
       unstaged ? `## Unstaged changes\n${unstaged}` : "",
       untracked ? `## Untracked files${untracked}` : "",
     ].filter(Boolean);
+    const combined = sections.join("\n\n");
+    let diffStat = "";
+    if (combined.length > DIRTY_PATCH_CHARS && trackedCodePaths.length > 0) {
+      const [stagedStat, unstagedStat] = await Promise.all([
+        staged
+          ? runOptionalDiff(["diff", "--cached", "--stat", "--", ...trackedCodePaths], "Staged stat")
+          : Promise.resolve(""),
+        unstaged
+          ? runOptionalDiff(["diff", "--stat", "--", ...trackedCodePaths], "Unstaged stat")
+          : Promise.resolve(""),
+      ]);
+      diffStat = [stagedStat.trim(), unstagedStat.trim()].filter(Boolean).join("\n").slice(0, 1_500);
+    }
     return {
       available: true,
+      rootDir: root,
       files,
-      patch: truncatePatch(sections.join("\n\n"), codeFiles),
+      patch: truncatePatch(combined, codeFiles, diffStat),
       lockfilesAndGeneratedAssets: lockOrGeneratedFiles,
     };
   } catch (error) {
     if (signal?.aborted) throw error;
     return { available: false, files: [], patch: "", lockfilesAndGeneratedAssets: [] };
   }
+}
+
+const MAX_WORK_DIRS = 12;
+const MAX_OTHER_REPOSITORIES = 2;
+const COMMAND_DIR_PATTERN =
+  /(?:^|[;&|]\s*)(?:cd|pushd)\s+(?:"([^"]+)"|'([^']+)'|(\S+))|\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/g;
+
+/**
+ * Collects absolute working directories touched by the session (oldest to newest)
+ * from carried/current file paths and shell commands so Git state can be found even
+ * when the session's own directory is not a repository.
+ */
+export function extractWorkDirs(
+  fileOps: { read?: Iterable<string>; written?: Iterable<string>; edited?: Iterable<string> },
+  prior: { touchedModifiedFiles?: Iterable<string>; activeDirtyFiles?: Iterable<string> },
+  messages: readonly AgentMessage[],
+): string[] {
+  const dirs = new Set<string>();
+  const addDir = (dir: string | undefined) => {
+    if (!dir) return;
+    const trimmed = dir.trim();
+    if (trimmed && path.isAbsolute(trimmed)) touchPath(dirs, path.normalize(trimmed));
+  };
+  const addFile = (file: string | undefined) => {
+    if (file && path.isAbsolute(file)) addDir(path.dirname(file));
+  };
+  for (const file of prior.activeDirtyFiles ?? []) addFile(file);
+  for (const file of prior.touchedModifiedFiles ?? []) addFile(file);
+  for (const file of fileOps.read ?? []) addFile(file);
+  for (const file of fileOps.written ?? []) addFile(file);
+  for (const file of fileOps.edited ?? []) addFile(file);
+
+  const inspectCall = (name: unknown, args: any) => {
+    if (!args || typeof args !== "object") return;
+    if (typeof args.path === "string") addFile(args.path);
+    if (typeof args.cwd === "string") addDir(args.cwd);
+    if (typeof args.workdir === "string") addDir(args.workdir);
+    if ((name === "bash" || name === "powershell") && typeof args.command === "string") {
+      for (const match of args.command.matchAll(COMMAND_DIR_PATTERN)) {
+        addDir(match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? match[6]);
+      }
+    }
+  };
+  for (const message of messages as any[]) {
+    if (message?.role === "assistant" && Array.isArray(message.content)) {
+      for (const block of message.content) {
+        if (block?.type === "toolCall") inspectCall(block.name, block.arguments);
+      }
+    } else if (message?.role === "toolResult") {
+      for (const call of message.nestedCalls?.calls ?? []) inspectCall(call.name, call.arguments);
+    }
+  }
+  return [...dirs];
+}
+
+/**
+ * The session directory's Git state, plus uncommitted files in other repositories the session worked in.
+ * When the session directory is not a repository, the most recently worked-in repository (preferring one
+ * with uncommitted changes) takes its place. Files outside the session's own repository keep absolute paths.
+ */
+export async function getSessionGitState(
+  sessionDir?: string,
+  workDirs: readonly string[] = [],
+  signal?: AbortSignal,
+): Promise<GitEngineeringState> {
+  const candidates = [...workDirs].reverse().slice(0, MAX_WORK_DIRS);
+  const roots = await Promise.all(
+    candidates.map((directory) =>
+      runGit(directory, ["rev-parse", "--show-toplevel"], signal).then(
+        (root) => root.trim(),
+        (error) => {
+          if (signal?.aborted) throw error;
+          return "";
+        },
+      ),
+    ),
+  );
+  const own = await getGitEngineeringState(sessionDir, signal);
+  const otherRoots = [...new Set(roots)]
+    .filter((root) => root && root !== own.rootDir)
+    .slice(0, MAX_OTHER_REPOSITORIES + 1);
+  const others = await Promise.all(otherRoots.map((root) => getGitEngineeringState(root, signal)));
+  const dirty = others.filter((state) => state.available && state.files.length > 0);
+  const main = own.available ? own : (dirty[0] ?? others.find((state) => state.available));
+  if (!main) return own;
+  const inRoot = (state: GitEngineeringState) => (file: string) =>
+    state === own || !state.rootDir ? file : path.join(state.rootDir, file);
+  const listed = [main, ...dirty.filter((state) => state !== main).slice(0, MAX_OTHER_REPOSITORIES)];
+  return {
+    available: true,
+    ...(own.rootDir ? { rootDir: own.rootDir } : main.rootDir ? { rootDir: main.rootDir } : {}),
+    files: listed.flatMap((state) => state.files.map((file) => ({ ...file, path: inRoot(state)(file.path) }))),
+    patch: main === own || !main.patch ? main.patch : `Repository: ${main.rootDir}\n${main.patch}`,
+    lockfilesAndGeneratedAssets: listed.flatMap((state) => state.lockfilesAndGeneratedAssets.map(inRoot(state))),
+  };
 }
 
 const REQUIRED_SECTION_PATTERNS = [
@@ -1307,14 +1426,29 @@ export async function runSmartCompaction(options: RunSmartCompactionOptions): Pr
 
   // Deterministic file operation accumulation across cycles
   const prior = extractPriorFileState(branchEntries);
+  const priorCompaction = [...branchEntries]
+    .reverse()
+    .find((entry: any) => entry?.type === "compaction" && Array.isArray(entry.details?.activeDirtyFiles)) as
+    { details?: { activeDirtyFiles?: string[] } } | undefined;
+  const priorDirtyFiles = priorCompaction?.details?.activeDirtyFiles;
   const { readFiles: readFilesList, touchedModifiedFiles: touchedModifiedFilesList } = accumulateFileLists(
     prior,
     fileOps,
   );
-  const gitState = await getGitEngineeringState(ctx.cwd, signal);
+  const workDirs = extractWorkDirs(
+    fileOps,
+    { touchedModifiedFiles: prior.touchedModifiedFiles, activeDirtyFiles: priorDirtyFiles },
+    messagesToSummarize,
+  );
+  const gitState = await getSessionGitState(ctx.cwd, workDirs, signal);
   const activeDirtyFilesList = gitState.files.map((file) => file.path);
   const activeBackgroundProcesses = getActiveBackgroundProcesses(ctx);
   const runningSubagents = getRunningSubagents(ctx);
+
+  const maxUserMessageTokens = config.maxUserMessageTokens ?? DEFAULT_MAX_USER_MESSAGE_TOKENS;
+  const branchUserMessages =
+    maxUserMessageTokens > 0 ? collectBranchUserMessages(branchEntries, firstKeptEntryId, previousSummary) : [];
+  const userMessagesXml = formatUserMessages(branchUserMessages, maxUserMessageTokens);
 
   const fileOpsXml = formatFileOperationsXml({
     readFiles: readFilesList,
@@ -1327,7 +1461,7 @@ export async function runSmartCompaction(options: RunSmartCompactionOptions): Pr
     lockfilesAndGeneratedAssets: gitState.lockfilesAndGeneratedAssets,
   });
 
-  const finalSummary = `${CHECKPOINT_RESUMPTION_PREAMBLE}${finalSummaryText}${fileOpsXml}`;
+  const finalSummary = `${CHECKPOINT_RESUMPTION_PREAMBLE}${finalSummaryText}${userMessagesXml}${fileOpsXml}`;
   const cycleCount = prior.cycleCount + 1;
 
   const details: SmartCompactionDetails = {
@@ -1358,6 +1492,7 @@ export async function runSmartCompaction(options: RunSmartCompactionOptions): Pr
     structuredMessages: succeeded?.structured?.messages.length,
     structuredBytes: succeeded?.structured?.bytes,
     retainedIdentifiersAppended: retainedIdentifiersAppended > 0 ? retainedIdentifiersAppended : undefined,
+    carriedUserMessages: userMessagesXml ? branchUserMessages.length : undefined,
     durationMs: Date.now() - startedAt,
     timestamp: Date.now(),
   };

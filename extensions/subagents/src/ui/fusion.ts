@@ -1,7 +1,13 @@
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { openModelPicker } from "../../../shared/model-picker.ts";
 import { oneLine } from "../../../shared/tui-dashboard.ts";
-import { loadSubagentConfig, resolveProfile, type SubagentConfig } from "../config.ts";
+import {
+  FUSION_STRATEGIES,
+  loadSubagentConfig,
+  resolveProfile,
+  type FusionStrategy,
+  type SubagentConfig,
+} from "../config.ts";
 import { REASONING_EFFORTS, type ReasoningEffort } from "../domain.ts";
 
 export function samePair(ctx: ExtensionContext, config: SubagentConfig, thinking: string) {
@@ -53,11 +59,18 @@ export function fusionUsage(branch: SessionEntry[]) {
 
 export function createFusionControls(pi: ExtensionAPI) {
   let enabled: boolean | undefined;
+  let strategy: FusionStrategy | undefined;
   let tiers: SubagentConfig["tiers"] = {};
   const config = (ctx: ExtensionContext, resumable = false) =>
-    loadSubagentConfig(ctx.cwd, ctx.isProjectTrusted(), { fusion: enabled, tiers, resumable });
+    loadSubagentConfig(ctx.cwd, ctx.isProjectTrusted(), {
+      fusion: enabled,
+      fusionStrategy: strategy,
+      tiers,
+      resumable,
+    });
   const reset = () => {
     enabled = undefined;
+    strategy = undefined;
     tiers = {};
   };
   const refresh = (ctx: ExtensionContext) => {
@@ -68,23 +81,29 @@ export function createFusionControls(pi: ExtensionAPI) {
     ctx.ui.setStatus(
       "fusion",
       current.fusion
-        ? `Fusion · ${oneLine(label).split("/").at(-1)?.slice(0, 30)} · ${sidekick?.thinking ?? pi.getThinkingLevel()}`
+        ? `Fusion (${current.fusionStrategy}) · ${oneLine(label).split("/").at(-1)?.slice(0, 30)} · ${sidekick?.thinking ?? pi.getThinkingLevel()}`
         : undefined,
     );
   };
   const summary = (ctx: ExtensionContext) => {
     const current = config(ctx);
-    const preview = loadSubagentConfig(ctx.cwd, ctx.isProjectTrusted(), { fusion: true, tiers });
+    const preview = loadSubagentConfig(ctx.cwd, ctx.isProjectTrusted(), {
+      fusion: true,
+      fusionStrategy: strategy,
+      tiers,
+    });
     const lead = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "parent";
     const effort = pi.getThinkingLevel();
     const sidekick = resolveProfile(preview, { agentType: "sidekick" });
     const light = preview.tiers.light;
     return [
-      `Fusion ${current.fusion ? "on" : "off"} · ${enabled === undefined ? "configured default" : "this session"}`,
+      `Fusion ${current.fusion ? "on" : "off"} · strategy: ${preview.fusionStrategy} · ${enabled === undefined && strategy === undefined ? "configured default" : "this session"}`,
       `Lead: ${lead} · ${effort} (/model)`,
       `Sidekick: ${sidekick.model ?? lead} · ${sidekick.thinking ?? effort}`,
       `Light tier: ${light?.model ?? lead} · ${light?.thinking ?? effort}`,
-      ...(samePair(ctx, preview, effort) ? ["Same model and effort: default handoffs run directly on the lead."] : []),
+      ...(preview.fusionStrategy === "delegate" && samePair(ctx, preview, effort)
+        ? ["Same model and effort: default handoffs run directly on the lead."]
+        : []),
     ].join("\n");
   };
   pi.on("session_start", (_event, ctx) => {
@@ -97,18 +116,20 @@ export function createFusionControls(pi: ExtensionAPI) {
   });
   pi.on("model_select", (_event, ctx) => refresh(ctx));
   pi.on("thinking_level_select", (_event, ctx) => refresh(ctx));
-  const actions = ["on", "off", "medium", "light", "usage", "reset", "status"];
+  const actions = ["on", "off", "cascade", "delegate", "strategy", "medium", "light", "usage", "reset", "status"];
   pi.registerCommand("fusion", {
-    description: "Manage Fusion for this session, choose child models or inspect usage",
+    description: "Manage Fusion for this session, choose strategy or child models, or inspect usage",
     getArgumentCompletions: (prefix) =>
       actions.filter((x) => x.startsWith(prefix.trim())).map((value) => ({ value, label: value })),
     async handler(args, ctx) {
       if (ctx.mode !== "tui") return;
       let action = args.trim();
       if (!action) {
+        const menuActions = ["on", "off", "strategy", "medium", "light", "usage", "reset"];
         const options = [
           "Enable for this session",
           "Disable for this session",
+          "Choose strategy (cascade / delegate)",
           "Choose medium model and effort",
           "Choose light model and effort",
           "View branch usage",
@@ -116,11 +137,27 @@ export function createFusionControls(pi: ExtensionAPI) {
         ];
         const selected = await ctx.ui.select(summary(ctx), options);
         if (!selected) return;
-        action = actions[options.indexOf(selected)];
+        action = menuActions[options.indexOf(selected)]!;
       }
       if (action === "usage") return ctx.ui.notify(fusionUsage(ctx.sessionManager.getBranch()), "info");
       if (action === "on" || action === "off") enabled = action === "on";
-      else if (action === "reset") reset();
+      else if (action === "cascade" || action === "delegate") strategy = action;
+      else if (action === "strategy" || action.startsWith("strategy ")) {
+        const requested = action.slice("strategy".length).trim();
+        if (requested) {
+          if (!FUSION_STRATEGIES.includes(requested as FusionStrategy)) {
+            return ctx.ui.notify(`Use /fusion strategy ${FUSION_STRATEGIES.join(" | ")}`, "error");
+          }
+          strategy = requested as FusionStrategy;
+        } else {
+          const picked = await ctx.ui.select("Fusion strategy · this session", [
+            "cascade — lead builds in warm context; sidekick for parallel/stuck; bounded reviewer",
+            "delegate — hand settled implementation to sidekick; best when lanes are cheaper",
+          ]);
+          if (!picked) return;
+          strategy = picked.startsWith("delegate") ? "delegate" : "cascade";
+        }
+      } else if (action === "reset") reset();
       else if (action === "medium" || action === "light") {
         const model = await openModelPicker(ctx, {
           title: `Fusion ${action} tier · this session`,
@@ -136,7 +173,11 @@ export function createFusionControls(pi: ExtensionAPI) {
         };
       } else if (action !== "status") return ctx.ui.notify(`Use /fusion ${actions.join(" | ")}`, "error");
       refresh(ctx);
-      ctx.ui.notify(summary(ctx), samePair(ctx, config(ctx), pi.getThinkingLevel()) ? "warning" : "info");
+      const active = config(ctx);
+      ctx.ui.notify(
+        summary(ctx),
+        active.fusionStrategy === "delegate" && samePair(ctx, active, pi.getThinkingLevel()) ? "warning" : "info",
+      );
     },
   });
   return { config, refresh, summary };

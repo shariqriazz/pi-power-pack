@@ -224,6 +224,7 @@ test("profile resolution applies explicit overrides before profile and persona d
   const config: SubagentConfig = {
     maxConcurrent: 4,
     fusion: false,
+    fusionStrategy: "cascade",
     tiers: {},
     profiles: { reviewer: { capability: "read-only", model: "profile-model", instructions: "Review." } },
     personas: { concise: { instructions: "Be concise.", model: "persona-model", isolation: "worktree" } },
@@ -263,11 +264,20 @@ test("fusion mode is off by default and adds tiered profiles when enabled", () =
     saveConfigDocument("global", cwd, JSON.stringify({ fusion: true }));
     const on = loadSubagentConfig(cwd, true);
     assert.equal(on.fusion, true);
+    assert.equal(on.fusionStrategy, "cascade");
     assert.equal(on.fusionReviewTurns, 40);
     assert.throws(
       () => saveConfigDocument("global", cwd, JSON.stringify({ fusionReviewTurns: 0 })),
       /fusionReviewTurns/,
     );
+    assert.throws(
+      () => saveConfigDocument("global", cwd, JSON.stringify({ fusionStrategy: "swarm" })),
+      /fusionStrategy must be cascade or delegate/,
+    );
+    saveConfigDocument("global", cwd, JSON.stringify({ fusion: true, fusionStrategy: "delegate" }));
+    assert.equal(loadSubagentConfig(cwd, true).fusionStrategy, "delegate");
+    assert.equal(loadSubagentConfig(cwd, true, { fusionStrategy: "cascade" }).fusionStrategy, "cascade");
+    saveConfigDocument("global", cwd, JSON.stringify({ fusion: true }));
     assert.deepEqual(
       Object.fromEntries(
         ["sidekick", "explore", "reviewer", "worker", "verifier", "general-purpose"].map((name) => [
@@ -287,6 +297,8 @@ test("fusion mode is off by default and adds tiered profiles when enabled", () =
     assert.equal(on.profiles.verifier?.capability, "execute");
     assert.equal(on.profiles.explore?.capability, "execute");
     assert.match(on.profiles.explore?.instructions ?? "", /Do not modify files/);
+    assert.match(on.profiles.reviewer?.instructions ?? "", /trace the user's request/i);
+    assert.match(on.profiles.reviewer?.instructions ?? "", /Not verified:/);
 
     saveConfigDocument("project", cwd, JSON.stringify({ fusion: false }));
     assert.equal(loadSubagentConfig(cwd, true).profiles.sidekick, undefined);

@@ -93,16 +93,21 @@ Project configuration is ignored for untrusted projects. `maxConcurrent` is boun
 
 ## Fusion mode
 
-Fusion is off by default. Open `/fusion` in Pi to see the pairing or choose models. Enabling it asks the lead to delegate within your request using the configured roles. You can still ask it to work solo. The lead keeps planning, architecture, diagnosis, security decisions, integration and final review.
+Fusion is off by default. Open `/fusion` in Pi to see the pairing, switch strategies, or choose models. Enabling it grants standing authority to use the configured roles within your request. You can still ask it to work solo. The lead always owns intent, planning, architecture, security decisions, integration, and final approval.
 
-- `/fusion on` and `/fusion off` override the default for this session. `/fusion reset` clears session overrides. Reloading or switching sessions also clears them.
+Two strategies are available via `fusionStrategy` in `subagents.json` or `/fusion`:
+
+- `cascade` (default): the lead investigates, builds, and tests in its own warm context; `sidekick` is used for a self-contained parallel part or when stuck after two failed fixes for the same problem; `reviewer` runs once before reporting large, risky, or uncovered changes. Best when child tiers cost as much as or more than the lead.
+- `delegate`: once the design is settled, the lead hands implementation and its narrow checks to `sidekick` in one go (keeping trivial fixes and live diagnosis). Best when child tiers are significantly cheaper than the lead.
+
+- `/fusion on` and `/fusion off` override the default for this session. `/fusion cascade`, `/fusion delegate`, or `/fusion strategy` switch strategy for this session. `/fusion reset` clears session overrides. Reloading or switching sessions also clears them.
 - `/fusion medium` and `/fusion light` choose a tier's model and thinking effort for this session. They do not enable delegation. Choose the lead with Pi's `/model`. Check the effective pairing with `/fusion status`.
 - `/fusion usage` shows lead, sidekick and other child tokens and recorded costs on this branch. It includes earlier work outside Fusion. Missing prices are marked unavailable. Child usage appears when a run settles.
-- `/subagents fusion on` or `off` saves a global default in the user's `subagents.json`. A trusted project's `"fusion": false` can turn that default off. A project file alone cannot authorize delegation. The session choice takes precedence.
+- `/subagents fusion on | off | cascade | delegate` saves global defaults in the user's `subagents.json`. A trusted project's `"fusion": false` can turn that default off. A project file alone cannot authorize delegation. The session choice takes precedence.
 
 ### Handoffs
 
-A plain `spawn_subagent` with `agent_type: "sidekick"` reuses the current session's implementer for the workspace. A follow-up steers it while running, continues it when idle, or reopens its saved session. If that file is missing, automatic handoff starts a replacement unless another process owns the running child. An explicit `resume_from` still requires the requested session. Use `workstream` to name a separate thread. Changes to model or policy start a fresh thread after existing work finishes. If the lead and sidekick have the same model and effort, the default request returns to the lead for direct execution only when the workstream has no active writer. A named thread or background request can still use an independent context.
+A plain `spawn_subagent` with `agent_type: "sidekick"` reuses the current session's implementer for the workspace. A follow-up steers it while running, continues it when idle, or reopens its saved session. If that file is missing, automatic handoff starts a replacement unless another process owns the running child. An explicit `resume_from` still requires the requested session. Use `workstream` to name a separate thread. Changes to model or policy start a fresh thread after existing work finishes. Under `delegate`, if the lead and sidekick have the same model and effort, the default request returns to the lead for direct execution only when the workstream has no active writer. A named thread or background request can still use an independent context.
 
 The tool returns immediately. For dependent work, Pi keeps the run open at settlement until the child finishes or asks a question. Input, cancellation, session changes or the 30-minute wait ceiling can release the wait without implying the child finished. Use `background: true` for independent work. Batches, worktrees, explicit resumes and calls with model, policy or context overrides use normal background dispatch and explicit IDs.
 
@@ -112,20 +117,21 @@ A normal child stop does not prove success. The dashboard and result card distin
 
 Fusion adds these profiles and tiers:
 
-| Profile           | Tier   | Capability | Use                                                          |
-| ----------------- | ------ | ---------- | ------------------------------------------------------------ |
-| `sidekick`        | medium | all        | decided implementation and debugging from a concrete failure |
-| `explore`         | medium | execute    | substantive read-only tracing                                |
-| `reviewer`        | medium | execute    | one fresh review of a final diff                             |
-| `worker`          | light  | all        | fully specified mechanical edits, docs, narrow tests         |
-| `verifier`        | light  | execute    | builds, tests, and reproductions; reports failures only      |
-| `general-purpose` | heavy  | all        | hard decided work after the sidekick is blocked              |
+| Profile           | Tier   | Capability | Use                                                                      |
+| ----------------- | ------ | ---------- | ------------------------------------------------------------------------ |
+| `sidekick`        | medium | all        | decided implementation and debugging from a concrete failure             |
+| `explore`         | medium | execute    | substantive read-only tracing                                            |
+| `reviewer`        | medium | execute    | fresh-context review: traces requirements first, then introduced defects |
+| `worker`          | light  | all        | fully specified mechanical edits, docs, narrow tests                     |
+| `verifier`        | light  | execute    | builds, tests, and reproductions; reports failures only                  |
+| `general-purpose` | heavy  | all        | hard decided work after the sidekick is blocked                          |
 
 Each tier maps to a model and thinking level for children; the lead keeps the model you selected in Pi. An unset tier, or an unset field, inherits the parent session's, so with no `tiers` block every child runs on the parent's model:
 
 ```json
 {
   "fusion": true,
+  "fusionStrategy": "cascade",
   "tiers": {
     "light": { "model": "provider/fast-model", "thinking": "medium" },
     "medium": { "model": "provider/coding-model", "thinking": "xhigh" }
