@@ -42,6 +42,7 @@ interface Entry {
   killRequested: boolean;
   settling: boolean;
   settledFinal: boolean;
+  finalizePromise?: Promise<void>;
 }
 
 export interface TerminalManagerView {
@@ -314,47 +315,52 @@ export class TerminalManager {
     }
   }
 
-  private async finalize(entry: Entry, exitCode: number, signal?: number): Promise<void> {
-    if (entry.settledFinal || entry.settling) return;
+  private finalize(entry: Entry, exitCode: number, signal?: number): Promise<void> {
+    if (entry.finalizePromise) return entry.finalizePromise;
+    if (entry.settledFinal) return Promise.resolve();
     entry.settling = true;
-    let flushed = entry.spill.writableFinished;
-    let flushTimer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        new Promise<void>((resolve) => {
-          if (flushed) {
-            resolve();
-            return;
-          }
-          entry.spill.end(() => {
-            flushed = true;
-            resolve();
-          });
-        }),
-        new Promise<void>((resolve) => {
-          flushTimer = setTimeout(resolve, FLUSH_GRACE_MS);
-        }),
-      ]);
-    } finally {
-      if (flushTimer) clearTimeout(flushTimer);
-    }
-    if (!flushed) {
-      entry.snapshot.errorText ??= "Full-log flush timed out; the spill file may be incomplete.";
-      entry.output.spillPath = undefined;
-      entry.spill.destroy();
-    }
-    if (entry.settledFinal) return;
-    entry.settledFinal = true;
-    entry.snapshot.exitCode = exitCode;
-    entry.snapshot.signal = signal || undefined;
-    entry.snapshot.status = entry.killRequested ? "killed" : exitCode === 0 ? "done" : "failed";
-    entry.snapshot.settledAt = Date.now();
-    entry.dataSubscription.dispose();
-    entry.exitSubscription.dispose();
-    entry.resolveSettled(entry.snapshot);
-    this.notify(entry.snapshot.id);
-    if (!this.disposed) this.settledListener?.(entry.snapshot);
-    this.prune();
+    const killed = entry.killRequested;
+    entry.finalizePromise = (async () => {
+      let flushed = entry.spill.writableFinished;
+      let flushTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          new Promise<void>((resolve) => {
+            if (flushed) {
+              resolve();
+              return;
+            }
+            entry.spill.end(() => {
+              flushed = true;
+              resolve();
+            });
+          }),
+          new Promise<void>((resolve) => {
+            flushTimer = setTimeout(resolve, FLUSH_GRACE_MS);
+          }),
+        ]);
+      } finally {
+        if (flushTimer) clearTimeout(flushTimer);
+      }
+      if (!flushed) {
+        entry.snapshot.errorText ??= "Full-log flush timed out; the spill file may be incomplete.";
+        entry.output.spillPath = undefined;
+        entry.spill.destroy();
+      }
+      if (entry.settledFinal) return;
+      entry.settledFinal = true;
+      entry.snapshot.exitCode = exitCode;
+      entry.snapshot.signal = signal || undefined;
+      entry.snapshot.status = killed ? "killed" : exitCode === 0 ? "done" : "failed";
+      entry.snapshot.settledAt = Date.now();
+      entry.dataSubscription.dispose();
+      entry.exitSubscription.dispose();
+      entry.resolveSettled(entry.snapshot);
+      this.notify(entry.snapshot.id);
+      if (!this.disposed) this.settledListener?.(entry.snapshot);
+      this.prune();
+    })();
+    return entry.finalizePromise;
   }
 
   private signal(entry: Entry, signal: "SIGTERM" | "SIGKILL"): void {
@@ -415,15 +421,19 @@ export class TerminalManager {
     await Promise.all(
       entries.map(async (entry) => {
         // Stop is complete only when the whole group is gone, not just the leader.
-        const running = entry.snapshot.status === "running";
-        if (!running && !this.groupAlive(entry)) return;
+        const running = entry.snapshot.status === "running" && !entry.settling;
+        if (!running && !entry.settling && !this.groupAlive(entry)) return;
         if (running) entry.killRequested = true;
-        this.signal(entry, "SIGTERM");
-        await this.waitForStop(entry, TERM_GRACE_MS);
-        if (entry.snapshot.status !== "running" && !this.groupAlive(entry)) return;
-        this.signal(entry, "SIGKILL");
-        await this.waitForStop(entry, KILL_GRACE_MS);
-        if (entry.snapshot.status === "running") {
+        if (running || this.groupAlive(entry)) {
+          this.signal(entry, "SIGTERM");
+          await this.waitForStop(entry, TERM_GRACE_MS);
+          if (entry.snapshot.status !== "running" && !this.groupAlive(entry)) return;
+          this.signal(entry, "SIGKILL");
+          await this.waitForStop(entry, KILL_GRACE_MS);
+        }
+        if (entry.finalizePromise) {
+          await entry.finalizePromise;
+        } else if (entry.snapshot.status === "running") {
           entry.snapshot.errorText ??= "Process exit was not observed after SIGKILL; output may be incomplete.";
           await this.finalize(entry, 137, 9);
         }

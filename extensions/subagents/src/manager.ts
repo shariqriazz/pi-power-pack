@@ -666,7 +666,9 @@ export function createSubagentManager(backend: SubagentBackend): SubagentManager
         await entry.session.send(text);
       } catch (error) {
         entry.restarting = false;
-        Object.assign(snapshot, previous);
+        if (snapshot.status === "running") {
+          Object.assign(snapshot, previous);
+        }
         if (error instanceof SendError && /closed/i.test(error.message)) {
           entry.sessionClosed = true;
         }

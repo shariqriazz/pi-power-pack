@@ -410,3 +410,45 @@ test("manager property (P-04): concurrency cap, single-settle per run, and zero 
     await manager.disposeAll();
   }
 });
+
+test("failed restart send does not overwrite a concurrent cancellation or settlement", async () => {
+  let rejectSend!: (error: Error) => void;
+  let sendCount = 0;
+  const backend: SubagentBackend = {
+    spawn: async (t) => {
+      const events = new EventChannel<SubagentEvent>();
+      events.push({ _tag: "RunSettled", outcome: { _tag: "Completed", finalText: "first" } });
+      return {
+        meta: () => ({ origin: t.origin }),
+        subscribe: (listener, onEnd) => events.subscribe(listener, onEnd),
+        send: async () => {
+          sendCount++;
+          await new Promise<void>((_resolve, reject) => {
+            rejectSend = reject;
+          });
+        },
+        interrupt: async () => {
+          events.push({ _tag: "RunSettled", outcome: { _tag: "Interrupted" } });
+        },
+        dispose: async () => {
+          events.end();
+        },
+      };
+    },
+  };
+  const manager = createSubagentManager(backend);
+  try {
+    const snap = await manager.spawn(task("initial"));
+    assert.equal(manager.get(snap.id)?.status, "done");
+    const restart = manager.send(snap.id, "follow-up");
+    assert.equal(sendCount, 1);
+    assert.equal(manager.get(snap.id)?.status, "running");
+    await manager.cancel([snap.id]);
+    assert.equal(manager.get(snap.id)?.status, "cancelled");
+    rejectSend(new Error("aborted while sending"));
+    await assert.rejects(restart, /aborted while sending/);
+    assert.equal(manager.get(snap.id)?.status, "cancelled");
+  } finally {
+    await manager.disposeAll();
+  }
+});

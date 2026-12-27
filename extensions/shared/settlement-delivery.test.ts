@@ -288,3 +288,26 @@ test("property (P-01): settlementDelivery invariants hold across random lifecycl
     assert.equal(flushedWhileBusy, 0);
   }
 });
+
+test("rejected hold promise settles without throwing and flushes queued messages", async () => {
+  const app = harness();
+  const deliver = settlementDelivery(app.pi);
+  start(app);
+  app.emit("agent_start", {});
+  let rejectHold!: (err: Error) => void;
+  deliver.hold(
+    "h-reject",
+    new Promise<void>((_resolve, reject) => {
+      rejectHold = reject;
+    }),
+  );
+  deliver(result("terminal"), "k-reject");
+
+  const beforeSettle = app.hooks.get("agent_before_settle")![0]!;
+  const pending = beforeSettle({ outcome: "completed", entries: [] }, { hasPendingMessages: () => false });
+  rejectHold(new Error("boom"));
+  const res = await pending;
+  assert.equal(res?.continue, true);
+  assert.equal(res?.entries.length, 1);
+  assert.equal(res?.entries[0]?.customType, "terminal");
+});

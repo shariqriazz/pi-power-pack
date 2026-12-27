@@ -211,12 +211,16 @@ export function settlementDelivery(pi: ExtensionAPI): DeliverSettlement {
   deliver.hold = (key, done, maxHoldMs = DEFAULT_MAX_HOLD_MS) => {
     const active = coordinator;
     if (!active || active.shuttingDown) return;
+    const settled = done.then(
+      () => undefined,
+      () => undefined,
+    );
     const entry: HoldEntry = {
-      done,
+      done: settled,
       deadline: Date.now() + Math.max(0, Number.isFinite(maxHoldMs) ? maxHoldMs : DEFAULT_MAX_HOLD_MS),
     };
     active.holds.set(key, entry);
-    void done.finally(() => {
+    void settled.then(() => {
       if (active.holds.get(key) === entry) active.holds.delete(key);
     });
   };
