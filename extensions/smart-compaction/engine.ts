@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
+import { homedir } from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -450,10 +451,44 @@ export async function getGitEngineeringState(cwd?: string, signal?: AbortSignal)
   }
 }
 
-const MAX_WORK_DIRS = 12;
+const MAX_WORK_DIRS = 24;
 const MAX_OTHER_REPOSITORIES = 2;
-const COMMAND_DIR_PATTERN =
-  /(?:^|[;&|]\s*)(?:cd|pushd)\s+(?:"([^"]+)"|'([^']+)'|(\S+))|\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/g;
+
+const SHELL_DIR_ARG = String.raw`((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|()<>"'])+)`;
+// Comments, heredocs, and quoted text are matched only to skip them: a `cd` inside can belong to another host.
+const SHELL_TOKENS = new RegExp(
+  [
+    String.raw`(?<=^|\s)#[^\n]*`,
+    String.raw`(?<!<)<<-?[ \t]*(["']?)([A-Za-z_]\w*)\1[\s\S]*?(?:\n[ \t]*\2(?=\s|$)|$)`,
+    String.raw`(?<=(?:^|[;&|({\n]|\b(?:then|else|do))[ \t]*)(cd|pushd|popd)\b(?:[ \t]+${SHELL_DIR_ARG})?`,
+    String.raw`\bgit[ \t]+-C[ \t]+${SHELL_DIR_ARG}`,
+    String.raw`"(?:\\[\s\S]|[^"\\])*"|'[^']*'`,
+    String.raw`[()]`,
+  ].join("|"),
+  "g",
+);
+
+/** Directories a shell command changes into or points git at. Ones that depend on other variables are skipped. */
+export function commandDirectories(command: string, base: string): string[] {
+  const directories: string[] = [];
+  let current = base;
+  const subshells: string[] = [];
+  const pushed: string[] = [];
+  for (const [token, , , builtin, changed, git] of command.matchAll(SHELL_TOKENS)) {
+    if (token === "(") subshells.push(current);
+    else if (token === ")") current = subshells.pop() ?? current;
+    else if (builtin === "popd") current = pushed.pop() ?? current;
+    const written = builtin === "popd" ? undefined : (changed ?? git);
+    if (!written) continue;
+    const target = written.replace(/["']/g, "").replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => homedir());
+    if (/^[-~]|[$`*?]/.test(target)) continue;
+    const directory = path.resolve(current, target);
+    directories.push(directory);
+    if (builtin === "pushd") pushed.push(current);
+    if (builtin) current = directory;
+  }
+  return directories;
+}
 
 /**
  * Collects absolute working directories touched by the session (oldest to newest)
@@ -464,15 +499,23 @@ export function extractWorkDirs(
   fileOps: { read?: Iterable<string>; written?: Iterable<string>; edited?: Iterable<string> },
   prior: { touchedModifiedFiles?: Iterable<string>; activeDirtyFiles?: Iterable<string> },
   messages: readonly AgentMessage[],
+  sessionDir?: string,
 ): string[] {
   const dirs = new Set<string>();
+  const absolute = (target: string | undefined): string | undefined => {
+    if (!target) return undefined;
+    const trimmed = target.trim().replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => homedir());
+    if (!trimmed) return undefined;
+    if (path.isAbsolute(trimmed)) return path.normalize(trimmed);
+    return sessionDir ? path.resolve(sessionDir, trimmed) : undefined;
+  };
   const addDir = (dir: string | undefined) => {
-    if (!dir) return;
-    const trimmed = dir.trim();
-    if (trimmed && path.isAbsolute(trimmed)) touchPath(dirs, path.normalize(trimmed));
+    const resolved = absolute(dir);
+    if (resolved) touchPath(dirs, resolved);
   };
   const addFile = (file: string | undefined) => {
-    if (file && path.isAbsolute(file)) addDir(path.dirname(file));
+    const resolved = absolute(file);
+    if (resolved) touchPath(dirs, path.dirname(resolved));
   };
   for (const file of prior.activeDirtyFiles ?? []) addFile(file);
   for (const file of prior.touchedModifiedFiles ?? []) addFile(file);
@@ -483,12 +526,12 @@ export function extractWorkDirs(
   const inspectCall = (name: unknown, args: any) => {
     if (!args || typeof args !== "object") return;
     if (typeof args.path === "string") addFile(args.path);
-    if (typeof args.cwd === "string") addDir(args.cwd);
-    if (typeof args.workdir === "string") addDir(args.workdir);
+    const workdir =
+      typeof args.workdir === "string" ? args.workdir : typeof args.cwd === "string" ? args.cwd : undefined;
+    if (workdir) addDir(workdir);
     if ((name === "bash" || name === "powershell") && typeof args.command === "string") {
-      for (const match of args.command.matchAll(COMMAND_DIR_PATTERN)) {
-        addDir(match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? match[6]);
-      }
+      const base = (workdir ? absolute(workdir) : undefined) ?? sessionDir ?? "/";
+      for (const directory of commandDirectories(args.command, base)) touchPath(dirs, directory);
     }
   };
   for (const message of messages as any[]) {
@@ -526,9 +569,24 @@ export async function getSessionGitState(
     ),
   );
   const own = await getGitEngineeringState(sessionDir, signal);
-  const otherRoots = [...new Set(roots)]
-    .filter((root) => root && root !== own.rootDir)
-    .slice(0, MAX_OTHER_REPOSITORIES + 1);
+  // A session can look into several clean repositories after the one it changed, so check them all for changes first.
+  const checked = await Promise.all(
+    [...new Set(roots)]
+      .filter((root) => root && root !== own.rootDir)
+      .map(async (root) => ({
+        root,
+        changed: await runGit(root, ["status", "--porcelain", "--untracked-files=normal"], signal).then(
+          (status) => status.trim() !== "",
+          (error) => {
+            if (signal?.aborted) throw error;
+            return false;
+          },
+        ),
+      })),
+  );
+  const otherRoots = [...checked.filter(({ changed }) => changed), ...checked.filter(({ changed }) => !changed)]
+    .slice(0, MAX_OTHER_REPOSITORIES + 1)
+    .map(({ root }) => root);
   const others = await Promise.all(otherRoots.map((root) => getGitEngineeringState(root, signal)));
   const dirty = others.filter((state) => state.available && state.files.length > 0);
   const main = own.available ? own : (dirty[0] ?? others.find((state) => state.available));
@@ -1439,6 +1497,7 @@ export async function runSmartCompaction(options: RunSmartCompactionOptions): Pr
     fileOps,
     { touchedModifiedFiles: prior.touchedModifiedFiles, activeDirtyFiles: priorDirtyFiles },
     messagesToSummarize,
+    ctx.cwd,
   );
   const gitState = await getSessionGitState(ctx.cwd, workDirs, signal);
   const activeDirtyFilesList = gitState.files.map((file) => file.path);

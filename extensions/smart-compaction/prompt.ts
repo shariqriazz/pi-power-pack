@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { cleanUserMessageText } from "./user-messages.ts";
 
 export const SMART_COMPACTION_SYSTEM_PROMPT = `You are a high-fidelity context continuity synthesizer for an autonomous coding agent.
 Your task is to analyze the preceding conversation and produce a comprehensive, structured checkpoint summary.
@@ -254,8 +255,12 @@ export function semanticSummary(summary: string): string {
 export function extractProtectedFacts(messages: AgentMessage[], previousSummary?: string): string[] {
   const facts = new Set<string>();
   const userSources = messages
-    .filter((message) => message.role === "user")
-    .map((message) => extractTextContent((message as any).content));
+    .filter((message) => {
+      const msg = message as { role?: string; synthetic?: boolean; injected?: boolean };
+      return msg.role === "user" && msg.synthetic !== true && msg.injected !== true;
+    })
+    .map((message) => cleanUserMessageText(extractTextContent((message as any).content)))
+    .filter(Boolean);
   const identifierSources = [...userSources];
   if (previousSummary) {
     identifierSources.push(semanticSummary(previousSummary));

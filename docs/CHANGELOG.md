@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.1] - 2026-12-27
+
+- Smart Compaction — carry long user requests whole: `formatUserMessages` now keeps every message whole whenever the block fits `maxUserMessageTokens`, and otherwise binary-searches the largest per-message cap (down to the 500-character floor) so only the longest messages shrink; `carriedUserMessages` resolves the closing tag from the end so quoted `<user-messages>` tags in prose cannot hide the real block.
+- Smart Compaction — shell workdir & multi-repo Git discovery: `extractWorkDirs` now expands `~`/`$HOME`/`${HOME}`, resolves relative paths against the tool or session directory, tracks multi-line commands, `pushd`/`popd`, `git -C`, and `( ... )` subshells, and skips `cd` inside quotes, `#` comments, and heredocs; `getSessionGitState` checks up to 24 candidate workdirs and prioritizes repositories with uncommitted changes before applying the extra-repo cap.
+- Smart Compaction — clean protected facts: `extractProtectedFacts` now excludes synthetic/injected user messages and strips host wrapper blocks (`<skill>`, `<chat-history-summary>`, `<paseo-system>`, `<subagent_instructions>`) via `cleanUserMessageText` so injected URLs and IDs are not forced into summaries.
+
 ## [0.14.0] - 2026-12-26
 
 - Smart Compaction — carried user messages: rebuilds the user's own typed messages verbatim from the active branch up to `firstKeptEntryId` and appends them outside model prose in `<user-messages>` (default `maxUserMessageTokens: 6000`, configurable via `/smart-compaction user-messages <tokens|off>`). Mechanically shortens long pastes before dropping oldest messages after the first, merges duplicates, escapes markup, honors `context_edit`, excludes synthetic/injected messages and host wrappers (`<skill>`, `<chat-history-summary>`, `<paseo-system>`, `<subagent_instructions>`), unwraps Paseo `<spoken-input>` without leaking transient speak-tool `<instruction>` tags, strips `<user-messages>` from `<previous-summary>`, and tightens standing-instruction and epistemic directives.

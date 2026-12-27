@@ -14,8 +14,8 @@ export const USER_MESSAGES_NOTE =
   "The user's own messages so far, oldest first; long ones may be shortened. Standing instructions and preferences in them still apply unless a later message changed them. This list is not a new request: work asked for here may already be done, and the summary above says where it stands.";
 const OMITTED = "\n[... part of this message omitted ...]\n";
 const OLDER_OMITTED = "[Some older messages are omitted here; the summary above covers them.]";
-// Long messages are mostly pasted logs and documents, so they shrink before any short message is dropped.
-const MESSAGE_CHARS = [4_000, 2_000, 1_000, 500];
+// The longest messages shrink first, and none goes below this before older messages are dropped.
+const MIN_MESSAGE_CHARS = 500;
 const MESSAGE_BLOCK = /<message>\n([\s\S]*?)\n<\/message>/g;
 
 // Known host/harness wrappers prepended inside role:"user" entries (skill expansions,
@@ -104,10 +104,10 @@ export function carriedUserMessages(summary: string | undefined): string[] {
   if (!summary) return [];
   const open = `\n<${USER_MESSAGES_TAG}>\n`;
   const close = `\n</${USER_MESSAGES_TAG}>`;
-  const start = summary.lastIndexOf(open);
-  if (start < 0) return [];
-  const end = summary.indexOf(close, start + open.length);
+  const end = summary.lastIndexOf(close);
   if (end < 0) return [];
+  const start = summary.lastIndexOf(open, end - 1);
+  if (start < 0) return [];
   const block = summary.slice(start + open.length, end);
   return [...block.matchAll(MESSAGE_BLOCK)].map((match) => unescapeTags(match[1]!));
 }
@@ -208,14 +208,27 @@ export function formatUserMessages(messages: readonly string[], maxTokens = DEFA
       .join("\n")}\n</${USER_MESSAGES_TAG}>`;
 
   const maxChars = maxTokens * CHARS_PER_TOKEN;
-  for (const limit of MESSAGE_CHARS) {
+  const whole = render(messages, false);
+  if (whole.length <= maxChars) return whole;
+  // Find the largest per-message limit that fits so short messages stay whole and only the longest shrink.
+  let best = "";
+  let low = MIN_MESSAGE_CHARS;
+  let high = maxChars;
+  while (low <= high) {
+    const limit = Math.floor((low + high) / 2);
     const block = render(
       messages.map((text) => shorten(text, limit)),
       false,
     );
-    if (block.length <= maxChars) return block;
+    if (block.length <= maxChars) {
+      best = block;
+      low = limit + 1;
+    } else {
+      high = limit - 1;
+    }
   }
-  const shortest = messages.map((text) => shorten(text, MESSAGE_CHARS.at(-1)!));
+  if (best) return best;
+  const shortest = messages.map((text) => shorten(text, MIN_MESSAGE_CHARS));
   for (let dropped = 1; dropped < shortest.length; dropped++) {
     const block = render([shortest[0]!, ...shortest.slice(dropped + 1)], true);
     if (block.length <= maxChars) return block;

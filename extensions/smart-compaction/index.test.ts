@@ -24,6 +24,7 @@ import {
   buildStructuredContext,
   byteBoundedCut,
   combineCompactionUsage,
+  commandDirectories,
   computeCompactionTokenCeiling,
   extractRepairableSummary,
   extractWorkDirs,
@@ -2342,8 +2343,8 @@ describe("smart-compaction invariants", () => {
       // Duplicate merging: first stays first; other duplicates move to newest slot.
       assert.deepEqual(mergeUserMessages(["goal", "rule A", "rule B", "goal", "rule A"]), ["goal", "rule B", "rule A"]);
 
-      // Long paste shortened mechanically (head + tail), surrogate-safe, markup escaped.
-      const emojiPaste = `START <script>alert(1)</script> & ${"😀".repeat(3_000)} END_MARKER`;
+      // Long paste exceeding budget is shortened mechanically (head + tail), surrogate-safe, markup escaped.
+      const emojiPaste = `START <script>alert(1)</script> & ${"😀".repeat(15_000)} END_MARKER`;
       const block = formatUserMessages([emojiPaste], DEFAULT_MAX_USER_MESSAGE_TOKENS);
       assert.ok(block.includes("&lt;script&gt;alert(1)&lt;/script&gt; &amp;"));
       assert.ok(block.includes("[... part of this message omitted ...]"));
@@ -2715,6 +2716,142 @@ describe("smart-compaction invariants", () => {
       } finally {
         cleanup();
       }
+    });
+
+    it("keeps a single long user message whole when it fits the budget and shrinks only the longest when over budget", () => {
+      const middleRule = "STANDING_RULE_IN_MIDDLE: never touch migrations without explicit approval.";
+      const longMsg = `${"A".repeat(6_000)}\n${middleRule}\n${"B".repeat(6_000)}`;
+      assert.ok(longMsg.length > 12_000);
+
+      // Fits inside default 6,000-token (~24,000-char) budget: must stay completely whole.
+      const wholeBlock = formatUserMessages([longMsg], 6_000);
+      assert.ok(wholeBlock.includes(middleRule), "middle rule must stay intact when message fits budget");
+      assert.ok(!wholeBlock.includes("[... part of this message omitted ...]"));
+      assert.ok(wholeBlock.length <= 6_000 * 4);
+
+      // Repeated compaction carrying the same long message must neither duplicate nor cut it.
+      const recovered = carriedUserMessages(`## 1. Primary Goal\nDone${wholeBlock}`);
+      assert.deepEqual(recovered, [longMsg]);
+      assert.deepEqual(mergeUserMessages(recovered, [longMsg]), [longMsg]);
+
+      // Several messages exceeding budget: short messages stay whole, only longest shrink, total <= budget.
+      const shortRule = "Short rule: always run validate.";
+      const huge1 = `${"X".repeat(14_000)}TAIL_ONE`;
+      const huge2 = `${"Y".repeat(14_000)}TAIL_TWO`;
+      const overBlock = formatUserMessages([shortRule, huge1, huge2], 4_000);
+      assert.ok(overBlock.length <= 4_000 * 4, `expected <= 16000 chars, got ${overBlock.length}`);
+      assert.ok(overBlock.includes(shortRule), "short message must remain untouched");
+      assert.ok(overBlock.includes("TAIL_ONE") && overBlock.includes("TAIL_TWO"), "tails of shortened messages kept");
+      assert.ok(overBlock.includes("[... part of this message omitted ...]"));
+
+      // Repeated merge of shortened version + original does not duplicate, even when cut lands on an emoji.
+      const emojiMsg = `${"🚀".repeat(400)}MIDDLE${"🎯".repeat(400)}`;
+      const shrunkEmoji = carriedUserMessages(`summary${formatUserMessages([emojiMsg], 250)}`);
+      assert.equal(shrunkEmoji.length, 1);
+      assert.deepEqual(mergeUserMessages(shrunkEmoji, [emojiMsg]), [emojiMsg]);
+    });
+
+    it("carriedUserMessages ignores quoted <user-messages> tags in model prose", () => {
+      const actual = formatUserMessages(["Keep diffs small."], 6_000);
+      const summary = `## 5. Key Decisions\nDiscussed the\n<user-messages>\n<message>\nFake quoted tag\n</message>\n</user-messages>\nformat.${actual}`;
+      assert.deepEqual(carriedUserMessages(summary), ["Keep diffs small."]);
+    });
+
+    it("commandDirectories and extractWorkDirs resolve ~, $HOME, relative cd, multiline, subshells, and ignore quotes/comments/heredocs", () => {
+      const home = os.homedir();
+      const base = "/tmp/session-root";
+      const cmd = [
+        "# cd /should/ignore-comment",
+        `ssh remote 'x; cd /srv/remote-app && ls'`,
+        'echo "cd /should/ignore-double-quote"',
+        "cat <<EOF",
+        "cd /should/ignore-heredoc",
+        "EOF",
+        "set -e",
+        "(cd sub/nested && git status)",
+        "cd ~/my-repo && pushd $HOME/other-repo && popd",
+        'git -C "${HOME}/third-repo" status',
+      ].join("\n");
+
+      const dirs = commandDirectories(cmd, base);
+      assert.ok(dirs.includes(path.resolve(base, "sub/nested")));
+      assert.ok(dirs.includes(path.join(home, "my-repo")));
+      assert.ok(dirs.includes(path.join(home, "other-repo")));
+      assert.ok(dirs.includes(path.join(home, "third-repo")));
+      assert.ok(!dirs.some((d) => d.includes("ignore-") || d.includes("remote-app")));
+
+      const extracted = extractWorkDirs(
+        { edited: ["rel/file.ts"] },
+        {},
+        [
+          {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "cd sub/work && pwd" } }],
+            timestamp: 1,
+          } as any,
+        ],
+        base,
+      );
+      assert.ok(extracted.includes(path.resolve(base, "rel")));
+      assert.ok(extracted.includes(path.resolve(base, "sub/work")));
+    });
+
+    it("getSessionGitState finds an older dirty repository even after three more recent clean repositories", async () => {
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), "smart-compaction-multirepo-"));
+      const nonRepo = path.join(base, "non-repo");
+      const dirtyRepo = path.join(base, "dirty-repo");
+      const cleanRepos = [0, 1, 2].map((i) => path.join(base, `clean-${i}`));
+      fs.mkdirSync(nonRepo, { recursive: true });
+      const initRepo = (dir: string) => {
+        fs.mkdirSync(dir, { recursive: true });
+        execFileSync("git", ["init", "-q"], { cwd: dir });
+        execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+        execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+        fs.writeFileSync(path.join(dir, "index.ts"), "export const x = 1;\n");
+        execFileSync("git", ["add", "index.ts"], { cwd: dir });
+        execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+      };
+      try {
+        initRepo(dirtyRepo);
+        fs.writeFileSync(path.join(dirtyRepo, "index.ts"), "export const x = 2;\n");
+        for (const r of cleanRepos) initRepo(r);
+
+        // Oldest first: dirtyRepo was touched before three clean repos.
+        const state = await getSessionGitState(nonRepo, [dirtyRepo, ...cleanRepos]);
+        assert.equal(state.available, true);
+        assert.ok(state.files.some((f) => f.path.endsWith("dirty-repo/index.ts")));
+        assert.match(state.patch, /export const x = 2/);
+      } finally {
+        fs.rmSync(base, { recursive: true, force: true });
+      }
+    });
+
+    it("extractProtectedFacts ignores URLs and IDs inside injected/wrapper blocks while keeping real user identifiers", () => {
+      const injectedUrl = "https://injected.example.com/skill-doc";
+      const realUrl = "https://real-user.example.com/ticket/42";
+      const facts = extractProtectedFacts([
+        {
+          role: "user",
+          content: `<skill name="demo">See ${injectedUrl} and 10.0.0.99</skill>\n\nCheck ${realUrl}`,
+          timestamp: 1,
+        } as any,
+        {
+          role: "user",
+          synthetic: true,
+          content: "Background report: https://synthetic.example.com/report 192.168.1.5",
+          timestamp: 2,
+        } as any,
+        {
+          role: "user",
+          content: "<paseo-system>Ping https://paseo.example.com/sys</paseo-system>",
+          timestamp: 3,
+        } as any,
+      ]);
+      assert.ok(facts.includes(realUrl));
+      assert.ok(!facts.includes(injectedUrl));
+      assert.ok(!facts.includes("10.0.0.99"));
+      assert.ok(!facts.includes("https://synthetic.example.com/report"));
+      assert.ok(!facts.includes("https://paseo.example.com/sys"));
     });
   });
 });
